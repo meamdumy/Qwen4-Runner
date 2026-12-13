@@ -1,0 +1,74 @@
+# Qwen4-Runner
+
+One PowerShell script that runs Qwen4 35B-A3B locally with [Basalt](https://github.com/jesdga95/basalt) on an
+RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-code) or in Basalt's own web chat.
+
+The first run sets everything up, asking before each install. Later runs skip setup and go straight to the menu.
+
+## You need
+
+- An NVIDIA **RTX 50-series** (Blackwell) GPU with a current driver. An 8 GB card is enough.
+- About **35 GB** of free disk space for the model.
+- **32 GB of RAM** or more is recommended. Parts of the model that don't fit on the GPU run from RAM.
+- Windows 10 or 11.
+
+Setup installs everything else for you:
+
+- Basalt
+- Python 3.12, if you don't have it
+- NVIDIA's CUDA 13 libraries (about 600 MB, kept inside the app folder; no CUDA toolkit needed)
+- The Visual C++ runtime, if it's missing
+- Claude Code, if you don't have it
+- The model, about 30 GB, saved in LM Studio's models folder
+- The DFlash 2 drafter, which makes generation faster, especially for code
+
+## Install
+
+Open PowerShell in the folder where you want to keep the script, then run:
+
+```powershell
+irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
+```
+
+Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates two desktop
+shortcuts:
+
+- **Basalt** asks which way to run the model.
+- **Basalt Chat** opens the web chat directly.
+
+If you downloaded the file from the browser instead, run `Unblock-File .\qwen4-run.ps1` once before starting it.
+
+## Ways to run it
+
+The **Basalt** shortcut asks which of these you want:
+
+1. **Claude Code with the Qwen check.** Before each command, and before each file change outside
+   `Documents\Claude-work`, Qwen is asked whether it could harm the PC. Safe work runs without prompts, and harmful
+   commands are blocked. Fixed rules always block a few things, whatever Qwen says:
+   - reading credentials and SSH keys
+   - disk and boot changes
+   - Windows system folders
+   - registry edits
+   - deleting whole drives or the user folder
+2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs.
+3. **Claude Code that asks before commands.** This is Claude Code's normal behavior, with no Qwen check.
+4. **Basalt's web chat** in your browser.
+
+You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual` or `-Web`. Other options:
+
+- `-Status` shows what is installed and running.
+- `-Stop` stops the server and frees the GPU.
+- `-Setup` runs setup again.
+- `-Update` installs the newest Basalt.
+
+## Please read
+
+- **The recommended model is *abliterated*.** Its refusals have been removed, so it will try to do whatever it is
+  asked.
+- **The Qwen check is a best-effort filter, not a guarantee.** The model can be wrong. Before the fixed rules were
+  added, it let through 2 of 10 harmful test commands. Every decision is written to `guard.log` in the app folder.
+- Basalt serves one request at a time. If something else is using it, other requests wait their turn.
+- Speeds measured on an RTX 5060 Ti 8 GB at 256K context: about 85 tokens/s with DFlash 2 (93 for code), and
+  78 tokens/s with the model's built-in MTP drafter.
+
+This project isn't affiliated with Basalt, Qwen, NVIDIA or Anthropic.

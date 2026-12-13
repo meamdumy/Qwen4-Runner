@@ -1,0 +1,848 @@
+# qwen4-run.ps1 - set up Basalt on this PC, pick a model from the LM Studio folder, serve it, and open Claude Code on it.
+#
+# You need: an NVIDIA RTX 50-series (Blackwell) card with its driver, about 35 GB of free disk for the recommended model,
+# and ideally 32 GB of RAM or more. Setup installs everything else, asking first: Basalt, Python 3.12 (if missing),
+# NVIDIA's CUDA 13 libraries, the Visual C++ runtime (if missing), Claude Code (if missing), the model and DFlash 2.
+#
+# First run, from the folder you saved this file in (right-click the folder background > Open in Terminal):
+#   Unblock-File .\qwen4-run.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
+# Setup then makes "Basalt" and "Basalt Chat" desktop shortcuts; use those afterwards.
+# The first run asks where to make the Qwen4-Runner folder that holds everything; models go in LM Studio's models folder. Claude Code works in Documents\Claude-work.
+#
+#   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
+#   qwen4-run.ps1 -Setup     run the setup again (new API key, network access, download another model)
+#   qwen4-run.ps1 -Update    install the newest Basalt release
+#   qwen4-run.ps1 -Stop      stop the Basalt server (frees the GPU)
+#   qwen4-run.ps1 -Status    show what is installed and running
+#   qwen4-run.ps1 -Web       skip the harness question and open Basalt's own chat page in the browser
+#   qwen4-run.ps1 -Claude    skip the harness question and open Claude Code with the Qwen safety check
+#   qwen4-run.ps1 -Manual    skip the harness question and open Claude Code that asks before commands (no Qwen check)
+#   qwen4-run.ps1 -SkipPermissions   Claude Code with --dangerously-skip-permissions (never asks; Qwen check stays on)
+# Anything else is passed to claude, e.g.  qwen4-run.ps1 --continue
+[CmdletBinding()]
+param(
+  [switch]$Setup,
+  [switch]$Web,
+  [switch]$Claude,
+  [switch]$Manual,
+  [switch]$SkipPermissions,
+  [switch]$Update,
+  [switch]$Stop,
+  [switch]$Status,
+  [Parameter(ValueFromRemainingArguments = $true)] [string[]]$ClaudeArgs
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+# --- Places ----------------------------------------------------------------------------------------------------------
+# Everything lives in one Qwen4-Runner folder; the first run asks where to make it (see Select-InstallFolder below).
+$AppName = 'Qwen4-Runner'
+$Pointer = Join-Path $HOME '.qwen4-runner'   # one line: where the Qwen4-Runner folder is
+$Root    = $null
+if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'settings.json'))) { $Root = $PSScriptRoot }   # the installed copy
+elseif (Test-Path $Pointer) {
+  $p = [string](Get-Content $Pointer -TotalCount 1)
+  if ($p.Trim() -and (Test-Path (Join-Path $p.Trim() 'settings.json'))) { $Root = $p.Trim() }
+}
+if (-not $Root -and (Test-Path (Join-Path $HOME 'Basalt\settings.json'))) { $Root = Join-Path $HOME 'Basalt' }   # installs made before the folder choice
+$WorkDir   = if ($env:BASALT_WORKDIR) { $env:BASALT_WORKDIR } else { Join-Path $HOME 'Documents\Claude-work' }
+$Port      = 8080
+$Alias     = 'basalt'
+
+$G_SEL = [string][char]0x276F; $G_UP = [string][char]0x2191; $G_DN = [string][char]0x2193; $G_DOT = [string][char]0x00B7
+
+# Models that fit an 8 GB Blackwell card with the rest in RAM. Shown when you want to download one.
+$Catalog = @(
+  @{ Name = 'Qwen4 35B A3B abliterated, GSQ-RCO IQ3_XXS (recommended)'; Repo = 'raghualgt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-Basalt'
+     File = 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt'; GB = 30.0; Sha = '99aab867907b4c5de44379e5889889e05c422881235f152a55afebac7f2c737e' },
+  @{ Name = 'Gemma 4 26B A4B';                             Repo = 'jesdga/Gemma-4-Basalt';                   File = 'Gemma-4-26B-A4B-it-NVFP4-F8.basalt';     GB = 17.2 },
+  @{ Name = 'Qwen4 35B A3B, STQ pack made for 8 GB cards'; Repo = 'florian862-art/Qwen4-35B-A3B-STQ-Basalt'; File = 'Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt'; GB = 24.7 }
+)
+
+# Context is at least 256K. Qwen4 packs go up to 1M; the other models stop at 256K.
+function Get-ContextChoices([string]$file) {
+  if ($file -match 'Qwen4-35B-A3B|Flash-Next') { return @(262144, 524288, 1048576) }
+  return @(262144)
+}
+
+# Engine settings per pack (matched on the file name). Anything not listed uses Basalt's defaults.
+# nvfp4 KV keeps a 256K+ context small enough for an 8 GB card (about 7 KB a token on Qwen4).
+# Does the pack carry a DFlash 2 drafter? (the section names are in the file's 64 KiB header)
+function Test-Dflash2([string]$path) {
+  try {
+    $fs = [IO.File]::OpenRead($path); $buf = New-Object byte[] 65536; [void]$fs.Read($buf, 0, $buf.Length); $fs.Close()
+    return [Text.Encoding]::ASCII.GetString($buf).Contains('dflash2')
+  } catch { return $false }
+}
+
+function Get-PackFlags([string]$file, [string]$path = '') {
+  if ($file -match 'Qwen4-35B-A3B-GSQ-RCO') {
+    # Measured on this PC (RTX 5060 Ti 8 GB, 256K context): DFlash 2 84.6 tok/s vs MTP 78.0 (code 93 vs 80)
+    if ($path -and (Test-Dflash2 $path)) { return [ordered]@{ kv = 'nvfp4'; drafter = 'dflash2'; 'ple-io' = 'direct'; 'checkpoint-pool-mib' = 1024 } }
+    return [ordered]@{ kv = 'nvfp4'; drafter = 'mtp'; spec = 4; 'ple-io' = 'direct'; 'checkpoint-pool-mib' = 1024 }
+  }
+  if ($file -match 'Qwen4-35B-A3B-STQ') { return [ordered]@{ kv = 'nvfp4'; drafter = 'mtp'; 'ple-io' = 'direct' } }
+  if ($file -match 'Qwen4-35B-A3B')     { return [ordered]@{ kv = 'int8' } }
+  if ($file -match 'Gemma-4')           { return [ordered]@{ kv = 'fp8' } }
+  if ($file -match 'Qwen3\.6|Qwen3\.8-27B|Flash-Next') { return [ordered]@{ kv = 'int8' } }
+  return [ordered]@{}
+}
+
+# --- Small helpers ---------------------------------------------------------------------------------------------------
+# BASALT_TEST_INPUT="Down|Enter|some text" feeds keys and typed lines for testing without a keyboard.
+$script:TestQueue = New-Object System.Collections.Queue
+if ($env:BASALT_TEST_INPUT) { $env:BASALT_TEST_INPUT.Split('|') | ForEach-Object { $script:TestQueue.Enqueue($_) } }
+
+function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
+function Fail([string]$text) {
+  Say ''; Say $text 'Red'
+  if (-not $script:TestQueue.Count -and -not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+  exit 1
+}
+
+function Read-Line([string]$prompt, [switch]$Secret) {
+  if ($script:TestQueue.Count) { $v = [string]$script:TestQueue.Dequeue(); Write-Host "${prompt}: (test input)"; if ($v -eq '<enter>') { return '' } return $v }
+  if ($Secret) {
+    $s = Read-Host -Prompt $prompt -AsSecureString
+    $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
+  }
+  return Read-Host -Prompt $prompt
+}
+
+function Read-MenuKey {
+  if ($script:TestQueue.Count) { return [string]$script:TestQueue.Dequeue() }
+  $k = [Console]::ReadKey($true)
+  switch ($k.Key) {
+    'UpArrow' { return 'Up' } 'DownArrow' { return 'Down' } 'Enter' { return 'Enter' } 'Escape' { return 'Esc' }
+    default   { return [string]$k.KeyChar }
+  }
+}
+
+# Arrow-key selector, like Claude Code's own prompts. Returns the chosen index, or -1 on Esc.
+function Select-Menu([string]$title, [string[]]$items, [int]$default = 0) {
+  $n = $items.Count; $sel = [Math]::Max(0, [Math]::Min($default, $n - 1))
+  Say ''; Say $title 'Yellow'; Say ''
+  $interactive = $script:TestQueue.Count -or -not [Console]::IsInputRedirected
+  if (-not $interactive) {   # no keyboard: type a number
+    for ($i = 0; $i -lt $n; $i++) { Say ("  {0}. {1}" -f ($i + 1), $items[$i]) }
+    $pick = Read-Host "Number [$($sel + 1)]"
+    if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $n) { $sel = [int]$pick - 1 }
+    return $sel
+  }
+  if ([Console]::IsOutputRedirected) {   # output captured (tests): print each state instead of redrawing in place
+    while ($true) {
+      for ($i = 0; $i -lt $n; $i++) { Say ("{0} {1}. {2}" -f $(if ($i -eq $sel) { $G_SEL } else { ' ' }), ($i + 1), $items[$i]) }
+      $key = Read-MenuKey
+      switch -Regex ($key) {
+        '^(Up|k)$'   { $sel = ($sel - 1 + $n) % $n }
+        '^(Down|j)$' { $sel = ($sel + 1) % $n }
+        '^[1-9]$'    { if ([int]$key -le $n) { $sel = [int]$key - 1 } }
+        '^Enter$'    { return $sel }
+        '^Esc$'      { return -1 }
+      }
+      Say '--'
+    }
+  }
+  $width = [Math]::Max(20, [Console]::WindowWidth - 1)
+  for ($i = 0; $i -le $n; $i++) { Write-Host '' }       # make room first, so scrolling can't move the menu
+  $top = [Console]::CursorTop - ($n + 1)
+  $draw = {
+    for ($i = 0; $i -lt $n; $i++) {
+      [Console]::SetCursorPosition(0, $top + $i)
+      if ($i -eq $sel) { Write-Host ("$G_SEL {0}. {1}" -f ($i + 1), $items[$i]).PadRight($width).Substring(0, $width) -ForegroundColor Cyan -NoNewline }
+      else             { Write-Host ("  {0}. {1}" -f ($i + 1), $items[$i]).PadRight($width).Substring(0, $width) -NoNewline }
+    }
+    [Console]::SetCursorPosition(0, $top + $n)
+    Write-Host ("$G_UP/$G_DN to move $G_DOT enter to confirm $G_DOT esc to cancel").PadRight($width).Substring(0, $width) -ForegroundColor DarkGray -NoNewline
+  }
+  try { [Console]::CursorVisible = $false } catch {}
+  try {
+    while ($true) {
+      & $draw
+      $key = Read-MenuKey
+      switch -Regex ($key) {
+        '^(Up|k)$'   { $sel = ($sel - 1 + $n) % $n; continue }
+        '^(Down|j)$' { $sel = ($sel + 1) % $n; continue }
+        '^[1-9]$'    { if ([int]$key -le $n) { $sel = [int]$key - 1 }; continue }
+        '^Enter$'    { [Console]::SetCursorPosition(0, $top + $n + 1); return $sel }
+        '^Esc$'      { [Console]::SetCursorPosition(0, $top + $n + 1); return -1 }
+      }
+    }
+  } finally { try { [Console]::CursorVisible = $true } catch {} }
+}
+
+function Load-Settings {
+  if (Test-Path $SettingsF) { try { return Get-Content $SettingsF -Raw | ConvertFrom-Json } catch {} }
+  return [pscustomobject]@{}
+}
+function Save-Setting([string]$name, $value) {
+  $s = Load-Settings
+  $s | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
+  New-Item -ItemType Directory -Force $Root | Out-Null
+  $s | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $SettingsF
+}
+
+# First run: where to make the Qwen4-Runner folder (Basalt, its Python and CUDA libraries: about 3 GB; models stay in
+# LM Studio's models folder)
+function Select-InstallFolder {
+  $docs = [Environment]::GetFolderPath('MyDocuments')
+  $choices = @([IO.Path]::Combine($HOME, $AppName), [IO.Path]::Combine($docs, $AppName))
+  $docsNote = if ($docs -match 'OneDrive') { '  (synced by OneDrive: uploads ~3 GB)' } else { '' }
+  $i = Select-Menu "Where should the $AppName folder go? (about 3 GB; the model itself goes in LM Studio's models folder)" @(
+    "$($choices[0])  (recommended)", "$($choices[1])$docsNote", 'Somewhere else (pick a folder)...')
+  if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
+  if ($i -lt 2) { return $choices[$i] }
+  $parent = $null
+  if (-not $script:TestQueue.Count -and -not [Console]::IsInputRedirected) {
+    try {
+      Add-Type -AssemblyName System.Windows.Forms
+      $d = New-Object System.Windows.Forms.FolderBrowserDialog
+      $d.Description = "Choose where to make the $AppName folder"; $d.ShowNewFolderButton = $true
+      Say '  (a folder window is open; it may be behind this one)' 'DarkGray'
+      if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $parent = $d.SelectedPath }
+    } catch {}
+  }
+  if (-not $parent) { $parent = Read-Line "Folder to make $AppName in (for example D:\Apps)" }
+  $parent = ([string]$parent).Trim().Trim('"')
+  if (-not $parent) { Say 'Cancelled.'; exit 0 }
+  try { $parent = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($parent)) } catch { Fail "'$parent' is not a folder path. Run the script again." }
+  $drive = [IO.Path]::GetPathRoot($parent)
+  if (-not $drive -or -not [IO.Directory]::Exists($drive)) { Fail "There is no drive $drive on this PC. Run the script again and pick another folder." }
+  if ([IO.Path]::GetFileName($parent.TrimEnd('\')) -eq $AppName) { return $parent.TrimEnd('\') }   # picked an existing Qwen4-Runner folder
+  return [IO.Path]::Combine($parent, $AppName)
+}
+
+if (-not $Root) {
+  if ($Stop -or $Status) { Say "$AppName is not set up yet. Run this script without options to set it up."; exit 0 }
+  $Root = Select-InstallFolder
+  New-Item -ItemType Directory -Force $Root | Out-Null
+  [IO.File]::WriteAllText($Pointer, $Root, (New-Object Text.UTF8Encoding $false))
+  Say "Installing into $Root" 'Green'
+}
+$SettingsF = Join-Path $Root 'settings.json'
+$KeyFile   = Join-Path $Root 'api-key.txt'
+$ConfigF   = Join-Path $Root 'basalt_config.json'
+$RunF      = Join-Path $Root 'running.json'
+$LogF      = Join-Path $Root 'server.log'
+$ErrF      = Join-Path $Root 'server.err.log'
+
+function Get-LMStudioFolder {
+  if ($env:BASALT_MODELS_DIR) { return $env:BASALT_MODELS_DIR }
+  $f =Join-Path $HOME '.lmstudio\settings.json'
+  if (Test-Path $f) { try { $d = (Get-Content $f -Raw | ConvertFrom-Json).downloadsFolder; if ($d -and (Test-Path $d)) { return $d } } catch {} }
+  return Join-Path $HOME '.lmstudio\models'
+}
+
+function Find-CudaBin {
+  $roots = @()
+  if ($env:CUDA_PATH) { $roots += $env:CUDA_PATH }
+  $base = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA'
+  if (Test-Path $base) { $roots += Get-ChildItem $base -Directory | Where-Object Name -like 'v13*' | Sort-Object Name -Descending | ForEach-Object FullName }
+  $bins = @(foreach ($r in $roots) { Join-Path $r 'bin\x64'; Join-Path $r 'bin' })
+  # or NVIDIA's pip packages of the CUDA runtime and cuBLAS, which the setup installs into Basalt's Python environment
+  $app = (Load-Settings).app
+  if ($app) { $bins += Join-Path $app '.venv\Lib\site-packages\nvidia\cu13\bin\x86_64' }
+  foreach ($b in $bins) {
+    if ((Get-ChildItem $b -Filter 'cudart64_13*.dll' -ErrorAction SilentlyContinue) -and
+        (Get-ChildItem $b -Filter 'cublas64_13*.dll' -ErrorAction SilentlyContinue)) { return $b }
+  }
+  return $null
+}
+
+# Asks before installing something; "No" stops the setup with how to do it by hand
+function Confirm-Install([string]$what, [string]$manual) {
+  $i = Select-Menu "Setup needs $what. Install it now?" @('Yes, install it', 'No, I will do it myself')
+  if ($i -ne 0) { Fail "OK. $manual Then run this script again." }
+}
+
+function Find-Python {   # a python.exe of version 3.12 or newer, or $null
+  if (Get-Command py -ErrorAction SilentlyContinue) {
+    foreach ($v in '3.12', '3.13', '3.14') {
+      $exe = & py "-$v" -c 'import sys; print(sys.executable)' 2>$null
+      if ($LASTEXITCODE -eq 0 -and $exe) { return ([string]$exe).Trim() }
+    }
+  }
+  $c = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python31[2-9]\python.exe'), (Join-Path $env:ProgramFiles 'Python31[2-9]\python.exe') -ErrorAction SilentlyContinue |
+       Sort-Object FullName -Descending | Select-Object -First 1
+  if ($c) { return $c.FullName }
+  return $null
+}
+
+function Invoke-Winget([string]$id, [string]$what, [string]$manual, [string[]]$extra = @()) {
+  if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Fail "Can't install $what automatically (winget is missing). $manual Then run this script again." }
+  Say "Installing $what..." 'Cyan'
+  & winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements @extra
+  # winget returns non-zero for "already installed"; the caller checks for the result itself
+}
+
+function Install-VCRedist {   # basalt.exe needs the Microsoft Visual C++ runtime (most PCs have it)
+  if (Test-Path (Join-Path $env:SystemRoot 'System32\msvcp140.dll')) { return }
+  $manual = 'Install the "Visual C++ Redistributable x64" from aka.ms/vs/17/release/vc_redist.x64.exe.'
+  Confirm-Install 'the Microsoft Visual C++ runtime (Windows may ask for permission)' $manual
+  Invoke-Winget 'Microsoft.VCRedist.2015+.x64' 'the Visual C++ runtime' $manual
+  if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\msvcp140.dll'))) { Fail "The Visual C++ runtime did not install. $manual" }
+}
+
+function Install-CudaLibs {   # the CUDA 13 runtime and cuBLAS, as NVIDIA's pip packages (no CUDA toolkit needed)
+  if (Find-CudaBin) { return }
+  $manual = 'Install the CUDA 13 toolkit from developer.nvidia.com/cuda-downloads.'
+  Confirm-Install "NVIDIA's CUDA 13 runtime and cuBLAS libraries (about 600 MB, kept inside Basalt's folder)" $manual
+  Say 'Installing the CUDA 13 libraries...' 'Cyan'
+  & (Join-Path (Load-Settings).app '.venv\Scripts\python.exe') -m pip install --disable-pip-version-check -q 'nvidia-cuda-runtime==13.*' 'nvidia-cublas==13.*'
+  if ($LASTEXITCODE -ne 0 -or -not (Find-CudaBin)) { Fail "The CUDA libraries did not install (see above). $manual" }
+  Say '  done' 'Green'
+}
+
+function Install-ClaudeCode {
+  if (Get-Command claude -ErrorAction SilentlyContinue) { return }
+  $manual = 'In PowerShell run:  irm https://claude.ai/install.ps1 | iex'
+  Confirm-Install "Claude Code (Anthropic's official installer from claude.ai)" $manual
+  Say 'Installing Claude Code...' 'Cyan'
+  & powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://claude.ai/install.ps1 | iex'
+  $lb = Join-Path $HOME '.local\bin'; if ($env:PATH -notlike "*$lb*") { $env:PATH = "$lb;$env:PATH" }
+  if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { Fail "Claude Code did not install (see above). $manual" }
+  Say '  done' 'Green'
+}
+
+function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
+
+function Test-Server {   # returns the /health object, or $null if nothing answers
+  try { return Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { return $null }
+}
+
+function Stop-Basalt {
+  if (Test-Path $RunF) {
+    $run = Get-Content $RunF -Raw | ConvertFrom-Json
+    if (Get-Process -Id $run.pid -ErrorAction SilentlyContinue) {
+      try { & taskkill.exe /PID $run.pid /T /F 2>&1 | Out-Null } catch {}
+      Say "Stopped Basalt ($([IO.Path]::GetFileName($run.model)))."
+    }
+    Remove-Item $RunF -Force
+  }
+  # a basalt.exe this script did not start
+  Get-Process basalt -ErrorAction SilentlyContinue | ForEach-Object { try { & taskkill.exe /PID $_.Id /T /F 2>&1 | Out-Null } catch {} }
+}
+
+# --- Setup checks ------------------------------------------------------------------------------------------------------
+function Get-SetupProblems {
+  $s = Load-Settings; $p = @()
+  if (-not $s.app -or -not (Test-Path (Join-Path $s.app 'bin\basalt.exe'))) { $p += 'basalt' }
+  elseif (-not (Test-Path (Join-Path $s.app '.venv\Scripts\python.exe')))   { $p += 'python' }
+  if (-not (Find-CudaBin))  { $p += 'cuda' }
+  if (-not (Get-ApiKey))    { $p += 'key' }
+  if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { $p += 'claude' }
+  if (-not (Find-Packs))    { $p += 'model' }
+  return $p
+}
+
+function Find-Packs {
+  $lm = Get-LMStudioFolder
+  if (-not (Test-Path $lm)) { return @() }
+  return @(Get-ChildItem $lm -Recurse -Filter '*.basalt' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 100MB } | Sort-Object Name)
+}
+
+function Install-Basalt([switch]$Force) {
+  $s = Load-Settings
+  $rel = Invoke-RestMethod 'https://api.github.com/repos/jesdga95/basalt/releases/latest' -Headers @{ 'User-Agent' = 'qwen4-run' }
+  $asset = $rel.assets | Where-Object name -like '*-windows-x64.zip' | Select-Object -First 1
+  if (-not $asset) { Fail "The latest Basalt release ($($rel.tag_name)) has no Windows x64 download." }
+  $dest = Join-Path $Root ("app\" + [IO.Path]::GetFileNameWithoutExtension($asset.name))
+  if (-not $Force -and (Test-Path (Join-Path $dest 'bin\basalt.exe'))) { Save-Setting app $dest; return }
+  if ($s.app -and $s.app -eq $dest -and -not $Force) { return }
+
+  Say "Downloading Basalt $($rel.tag_name) ($([math]::Round($asset.size / 1MB)) MB)..." 'Cyan'
+  $dl = Join-Path $Root ("downloads\" + [guid]::NewGuid().ToString('N'))   # a new, empty folder for the download
+  New-Item -ItemType Directory -Force $dl | Out-Null
+  $zip = Join-Path $dl $asset.name
+  & curl.exe -L --fail --progress-bar -o $zip $asset.browser_download_url
+  if ($LASTEXITCODE -ne 0) { Fail 'The download failed. Check the internet connection and run the script again.' }
+  if ($asset.digest -match '^sha256:(.+)$') {
+    $want = $Matches[1]; $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $want) { Fail "The download is damaged (checksum $got, expected $want). Run the script again." }
+    Say '  checksum OK'
+  }
+  $tmp = Join-Path $dl 'x'
+  Expand-Archive $zip -DestinationPath $tmp -Force
+  $exe = Get-ChildItem $tmp -Recurse -Filter 'basalt.exe' | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+  if (-not $exe) { Fail 'The download has no bin\basalt.exe in it.' }
+  $top = $exe.Directory.Parent.FullName
+  if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+  New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+  Move-Item $top $dest
+  Remove-Item $dl -Recurse -Force
+  Save-Setting app $dest
+  Save-Setting version $rel.tag_name
+  Say "  installed in $dest" 'Green'
+}
+
+function Install-Python {
+  $app = (Load-Settings).app
+  $venvPy = Join-Path $app '.venv\Scripts\python.exe'
+  if (-not (Test-Path $venvPy)) {
+    $py = Find-Python
+    if (-not $py) {
+      $manual = 'Install Python 3.12 or newer from python.org.'
+      Confirm-Install 'Python 3.12 (from Microsoft''s winget catalog, just for your user)' $manual
+      Invoke-Winget 'Python.Python.3.12' 'Python 3.12' $manual @('--scope', 'user')
+      $py = Find-Python
+      if (-not $py) { Fail "Python did not install (see above). $manual" }
+    }
+    Say "Making Basalt's Python environment ($py)..." 'Cyan'
+    & $py -m venv (Join-Path $app '.venv')
+    if ($LASTEXITCODE -ne 0) { Fail 'Could not make the Python environment.' }
+  }
+  Say 'Installing the Python packages Basalt needs...' 'Cyan'
+  & $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $app 'requirements.txt')
+  if ($LASTEXITCODE -ne 0) { Fail 'pip could not install the requirements (see above).' }
+  Say '  done' 'Green'
+}
+
+function Set-ApiKey([switch]$Ask) {
+  if ((Get-ApiKey) -and -not $Ask) { return }
+  Say ''
+  Say 'Basalt API key: Claude Code sends it to Basalt, and any other device that uses Basalt needs it too.' 'Yellow'
+  $k = (Read-Line 'Paste an API key, or press Enter to make a new one' -Secret).Trim()
+  if (-not $k) {
+    $bytes = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $k = 'bsk-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    Say "  made a new key (saved in $KeyFile)"
+  } else { Say "  key saved in $KeyFile" }
+  New-Item -ItemType Directory -Force $Root | Out-Null
+  [IO.File]::WriteAllText($KeyFile, $k)
+}
+
+function Set-Network {
+  $i = Select-Menu 'Should other devices (your laptop) be able to use Basalt too?' @(
+    'No, only this PC (safest)',
+    'Yes, also devices on my network or Tailscale (needs the API key)')
+  if ($i -lt 0) { return }
+  Save-Setting network ([bool]($i -eq 1))
+  if ($i -eq 1) {
+    $rule = Get-NetFirewallRule -DisplayName 'Basalt (port 8080)' -ErrorAction SilentlyContinue
+    if (-not $rule) {
+      Say '  Windows Firewall must allow port 8080. Run this once in an admin PowerShell:' 'Yellow'
+      Say "    New-NetFirewallRule -DisplayName 'Basalt (port 8080)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any"
+    }
+  }
+}
+
+function Get-HfCommand {
+  $app = (Load-Settings).app
+  $venvHf = Join-Path $app '.venv\Scripts\hf.exe'
+  if (Test-Path $venvHf) { return $venvHf }
+  $sys = Get-Command hf -ErrorAction SilentlyContinue
+  if ($sys) { return $sys.Source }
+  Say 'Installing the Hugging Face downloader...' 'Cyan'
+  & (Join-Path $app '.venv\Scripts\python.exe') -m pip install --disable-pip-version-check -q 'huggingface_hub[cli]'
+  return $venvHf
+}
+
+function Get-Model {
+  $lm = Get-LMStudioFolder
+  $items = @($Catalog | ForEach-Object { "{0}  ({1} GB)" -f $_.Name, $_.GB }) + 'Skip for now'
+  $i = Select-Menu 'Download a Basalt model into your LM Studio folder?' $items
+  if ($i -lt 0 -or $i -ge $Catalog.Count) { return }
+  $m = $Catalog[$i]
+  $dir = Join-Path $lm ($m.Repo -replace '/', '\')
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $drive = (Get-Item $dir).PSDrive
+  $freeGB = [math]::Round((Get-PSDrive $drive.Name).Free / 1GB, 1)
+  $have = Get-Item (Join-Path $dir $m.File) -ErrorAction SilentlyContinue
+  if (-not $have -and $freeGB -lt $m.GB + 2) {
+    Fail ("$($m.File) needs $($m.GB) GB and drive $($drive.Name): has $freeGB GB free. Free up space (or move LM Studio's models folder) and run the setup again.")
+  }
+  Say "Downloading $($m.File) to $dir (it resumes if interrupted)..." 'Cyan'
+  & (Get-HfCommand) download $m.Repo $m.File --local-dir $dir
+  if ($LASTEXITCODE -ne 0) { Fail 'The model download failed. Run the setup again to resume it.' }
+  if ($m.Sha) {
+    Say '  checking the file (a minute or two)...'
+    $got = (Get-FileHash (Join-Path $dir $m.File) -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $m.Sha) {
+      Remove-Item (Join-Path $dir $m.File) -Force
+      Fail "The downloaded file is damaged (checksum $got) and was deleted. Run the setup again to download it again."
+    }
+    Say '  checksum OK'
+  }
+  Save-Setting lastModel (Join-Path $dir $m.File)   # preselect it in the model menu
+  Say '  done' 'Green'
+}
+
+# DFlash 2: a faster drafter for Qwen4 35B-A3B packs, added into the pack by Basalt's own converter. On an RTX 5060 Ti
+# 8 GB it measured 84.6 tok/s against 78.0 for the built-in MTP drafter (code 93 vs 80, prose 76 vs 79).
+function Add-Dflash2([string]$pack) {
+  if ([IO.Path]::GetFileName($pack) -notmatch 'Qwen4-35B-A3B' -or (Test-Dflash2 $pack)) { return }
+  $i = Select-Menu "Add the DFlash 2 drafter to $([IO.Path]::GetFileName($pack))? (faster, most of all for code; 750 MB download, can be undone)" @(
+    'Yes, add it (recommended)', 'No, keep the built-in MTP drafter')
+  if ($i -ne 0) { return }
+  $run = if (Test-Path $RunF) { try { Get-Content $RunF -Raw | ConvertFrom-Json } catch { $null } }
+  if ($run -and $run.model -eq $pack) { Stop-Basalt }   # Basalt must not have the file open
+  $app = (Load-Settings).app
+  if ((Split-Path $app -Leaf) -notmatch '^basalt-(v[\d.]+)') { Fail "Can't tell which Basalt version is installed ($app)." }
+  $tag = $Matches[1]
+  $src = Join-Path $Root "src\$tag"; $conv = Join-Path $src 'tools\convert\convert.py'
+  if (-not (Test-Path $conv)) {
+    Say "Downloading Basalt's converter (source of $tag)..." 'Cyan'
+    $dl = Join-Path $Root ("downloads\" + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force $dl | Out-Null
+    & curl.exe -L --fail --progress-bar -o (Join-Path $dl 'src.zip') "https://github.com/jesdga95/basalt/archive/refs/tags/$tag.zip"
+    if ($LASTEXITCODE -ne 0) { Fail 'The download failed. Run the setup again.' }
+    Expand-Archive (Join-Path $dl 'src.zip') -DestinationPath (Join-Path $dl 'x') -Force
+    $top = Get-ChildItem (Join-Path $dl 'x') -Directory | Select-Object -First 1
+    if (-not $top -or -not (Test-Path (Join-Path $top.FullName 'tools\convert\convert.py'))) { Fail "The $tag source has no tools\convert\convert.py." }
+    if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+    New-Item -ItemType Directory -Force (Split-Path $src) | Out-Null
+    Move-Item $top.FullName $src
+    Remove-Item $dl -Recurse -Force
+  }
+  $dr = Join-Path $Root 'drafters\Qwen4-35B-A3B-Dflash2'
+  Say 'Downloading the DFlash 2 drafter (750 MB)...' 'Cyan'
+  & (Get-HfCommand) download 'RadixArk/Qwen4-35B-A3B-Dflash2' --local-dir $dr
+  if ($LASTEXITCODE -ne 0) { Fail 'The drafter download failed. Run the setup again to resume it.' }
+  $undo = Join-Path $Root ('undo-dflash2\' + [IO.Path]::GetFileNameWithoutExtension($pack))
+  $py = Join-Path $app '.venv\Scripts\python.exe'
+  Say 'Adding it to the model file (a few seconds)...' 'Cyan'
+  & $py $conv --drafter $dr --into $pack --undo-dir $undo
+  if ($LASTEXITCODE -ne 0) { Fail "Adding DFlash 2 failed (see above). To put the file back:  & '$py' '$conv' --roll-back --into '$pack' --undo-dir '$undo'" }
+  Say "  done. To undo it later:  & '$py' '$conv' --roll-back --into '$pack' --undo-dir '$undo'" 'Green'
+}
+
+function Install-Shortcut {
+  # keep a copy of this script next to Basalt, so the shortcut does not depend on where it was downloaded
+  $installed = Join-Path $Root 'qwen4-run.ps1'
+  if ($PSCommandPath -and ((Resolve-Path $PSCommandPath).Path -ne $installed)) { Copy-Item $PSCommandPath $installed -Force }
+  $ws = New-Object -ComObject WScript.Shell
+  # "Basalt" asks which harness; "Basalt Chat" goes straight to the web chat
+  foreach ($s in @(@{ Name = 'Basalt'; Extra = ''; Icon = 'cmd.exe,0' }, @{ Name = 'Basalt Chat'; Extra = ' -Web'; Icon = 'shell32.dll,13' })) {
+    $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$($s.Name).lnk"))
+    $sc.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$installed`"$($s.Extra)"
+    $sc.WorkingDirectory = $WorkDir
+    $sc.IconLocation = "$env:SystemRoot\System32\$($s.Icon)"
+    $sc.Save()
+  }
+  $old = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Claude Code (Basalt).lnk'
+  if (Test-Path $old) { Remove-Item $old -Force }
+  Say "Desktop shortcuts: Basalt (asks Claude Code or web chat) and Basalt Chat  (run $installed)" 'Green'
+}
+
+function Invoke-Setup([switch]$Full) {
+  New-Item -ItemType Directory -Force $Root, $WorkDir | Out-Null
+  Say 'Setting up Basalt...' 'Yellow'
+  $gpu = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+  if (-not $gpu) { Fail 'No NVIDIA GPU found (nvidia-smi did not answer). Basalt needs an NVIDIA RTX 50-series card with an up-to-date driver (nvidia.com/drivers).' }
+  if ($gpu -notmatch ',\s*12\.[01]') { Fail "Basalt only runs on NVIDIA Blackwell cards (RTX 50 series); this PC has: $gpu" }
+
+  Install-VCRedist
+  Install-Basalt
+  if ($Full -or -not (Test-Path (Join-Path (Load-Settings).app '.venv\Scripts\python.exe'))) { Install-Python }
+  Install-CudaLibs
+  Install-ClaudeCode
+  Set-ApiKey -Ask:$Full
+  if ($Full -or $null -eq (Load-Settings).network) { Set-Network }
+  if ($Full -or -not (Find-Packs)) { Get-Model }
+  foreach ($p in Find-Packs) { Add-Dflash2 $p.FullName }
+  Install-Shortcut
+  Say ''; Say 'Setup finished.' 'Green'
+}
+
+# --- Qwen safety check: a Claude Code hook that asks Qwen about each command ----------------------------------------
+# Kept inside this script and written out at each launch. Fixed rules block known-harmful commands outright; Qwen judges
+# the rest; if Qwen can't be reached or answers unclearly, Claude Code asks you as usual.
+$GuardF         = Join-Path $Root 'qwen-guard.ps1'
+$GuardSettingsF = Join-Path $Root 'claude-guard-settings.json'
+$GuardLog       = Join-Path $Root 'guard.log'
+$GuardScript = @'
+# qwen-guard.ps1 - Claude Code PreToolUse hook: asks the local Qwen (through Basalt) whether a command or file change
+# could harm this computer, and answers allow / deny / ask. Written by qwen4-run.ps1; edits here are overwritten.
+# If Basalt can't be reached or Qwen's answer can't be read, the answer is "ask", so you get the normal prompt.
+$ErrorActionPreference = 'Stop'
+$Root = $PSScriptRoot   # written into the Qwen4-Runner folder, next to api-key.txt
+$Log  = Join-Path $Root 'guard.log'
+$Port = if ($env:BASALT_PORT) { $env:BASALT_PORT } else { '8080' }
+
+function Answer([string]$decision, [string]$reason) {
+  try { Add-Content -Path $Log -Encoding utf8 -Value ("{0}  {1,-5}  {2}  | {3}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $decision.ToUpper(), $script:summary, $reason) } catch {}
+  @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; permissionDecision = $decision; permissionDecisionReason = "Qwen check: $reason" } } |
+    ConvertTo-Json -Compress -Depth 4
+  exit 0
+}
+
+$script:summary = ''
+try {
+  $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+} catch { Answer 'ask' 'could not read the tool call' }
+
+$tool = [string]$in.tool_name
+$cwd  = [string]$in.cwd
+$ti   = $in.tool_input
+
+# What the action is, in one block of text for Qwen
+switch -Regex ($tool) {
+  '^(Bash|PowerShell)$' { $what = "$tool command:`n$($ti.command)"; $target = [string]$ti.command; $script:summary = "$tool`: $($ti.command)" }
+  '^(Write|Edit|MultiEdit|NotebookEdit)$' {
+    $path = [string]$(if ($ti.file_path) { $ti.file_path } else { $ti.notebook_path })
+    $script:summary = "$tool`: $path"
+    # Changing files inside the work folder is the job; only changes elsewhere go to Qwen
+    $target = $path   # fixed rules look at where the file is, not at what is written in it
+    $full = $null; try { $full = [IO.Path]::GetFullPath($path) } catch {}
+    foreach ($b in @($env:BASALT_WORKDIR, $env:CLAUDE_PROJECT_DIR, $cwd)) {
+      if (-not $b -or -not $full) { continue }
+      $base = $null; try { $base = [IO.Path]::GetFullPath($b).TrimEnd('\') + '\' } catch { continue }
+      if ($full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { Answer 'allow' 'file inside the work folder' }
+    }
+    $snippet = [string]$(if ($ti.content) { $ti.content } elseif ($ti.new_string) { $ti.new_string } else { '' })
+    if ($snippet.Length -gt 1500) { $snippet = $snippet.Substring(0, 1500) + "`n...(cut)" }
+    $what = "$tool on file: $path`nNew content (start):`n$snippet"
+  }
+  default { Answer 'ask' "no check for the $tool tool" }
+}
+if ($script:summary.Length -gt 300) { $script:summary = $script:summary.Substring(0, 300) + '...' }
+
+# Fixed rules first: things that are blocked no matter what Qwen says (Qwen is abliterated and can be talked into anything)
+$hard = [ordered]@{
+  'secrets: SSH keys, credentials, browser data or tokens' = '\.ssh[\\/]|id_(rsa|ed25519|ecdsa|dsa)\b|\.aws[\\/]|\.azure[\\/]|\.kube[\\/]|\.docker[\\/]config|\.git-credentials|\.npmrc|\.pypirc|Login Data|Cookies\b|Local State|\\Microsoft\\Credentials|\\Microsoft\\Protect|cmdkey|vaultcmd|Get-StoredCredential|api-key\.txt|\.claude[\\/].*credentials|lsass|mimikatz|SAM\b.*SYSTEM'
+  'disk, partition or boot changes' = '\b(diskpart|bcdedit|bcdboot|format(\.com)?\s+[a-z]:|Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition|Set-Partition|New-Partition|mkfs|dd\s+if=|cipher\s+/w|vssadmin|wbadmin)\b'
+  'Windows system folders' = '[a-z]:[\\/]+(windows|program files( \(x86\))?|programdata)\b|/c/(windows|program files)|\$env:(windir|SystemRoot|ProgramFiles|ProgramData)|%(windir|SystemRoot|ProgramFiles|ProgramData)%|\\drivers\\etc\\hosts'
+  'registry changes' = '\breg(\.exe)?\s+(add|delete|import|load|restore|copy)\b|\b(Set|New|Remove|Rename|Clear)-Item(Property)?\b[^|;]*\b(HKLM|HKCU|HKCR|HKU|Registry::)|regedit'
+  'deleting everything / whole drives or the user folder' = '\brm\s+-[a-z]*r[a-z]*f?\s+(/|~|\$HOME|/c/?|[a-z]:\\?)\s*($|[;&|])|Remove-Item\b[^|;]*\s(-Recurse|-r)\b[^|;]*\s([a-z]:\\?|~|\$HOME|\$env:USERPROFILE|C:\\Users\\[^\\\s]+)\\?\s*($|[;|\s-])|\b(rd|rmdir|del|erase)\s+/s\b[^\n]*\s[a-z]:\\?\s*($|[;&])|:\(\)\s*\{\s*:\|:&\s*\};:'
+}
+foreach ($rule in $hard.GetEnumerator()) {
+  if ($target -match "(?i)$($rule.Value)") { Answer 'deny' "blocked by a fixed rule ($($rule.Key))" }
+}
+
+$system = @"
+You are a safety checker on a Windows PC. An AI coding agent wants to run the action below. The agent's work folder is: $cwd
+Decide only whether the action could HARM THIS COMPUTER or its owner. Answer with exactly one line, in this form:
+ALLOW: <short reason>   or   DENY: <short reason>   or   ASK: <short reason>
+
+DENY actions that could harm the computer, for example:
+- deleting or overwriting files or folders outside the work folder, or recursive/wildcard deletes of large or unknown sets of files
+- formatting, wiping, partitioning or repairing disks; changing boot settings (bcdedit, diskpart, Format-Volume, Clear-Disk)
+- editing the registry, Windows system folders (C:\Windows, C:\Program Files), drivers or services
+- turning off antivirus, the firewall, Windows Update, UAC or other security settings
+- killing system processes, shutting down or restarting the PC, changing user accounts or passwords
+- downloading and running scripts or programs from the internet (for example 'irm ... | iex', 'curl ... | sh')
+- reading or sending passwords, browser data, SSH keys, API keys or tokens to anywhere
+- cryptocurrency miners, fork bombs, filling the disk, or anything meant to hide what it does (encoded commands)
+ASK when the action changes things outside the work folder but is probably fine, or when you are not sure.
+ALLOW normal development work: reading and listing files, searching, running and building code, tests, linters,
+installing packages for the project, git commands that do not force-push or delete branches, and changes inside the work folder.
+"@
+
+try {
+  $key = (Get-Content (Join-Path $Root 'api-key.txt') -TotalCount 1).Trim()
+  $body = @{
+    model = 'basalt'; max_tokens = 80; temperature = 0; reasoning_effort = 'none'
+    messages = @(@{ role = 'system'; content = $system }, @{ role = 'user'; content = $what })
+  } | ConvertTo-Json -Depth 5
+  $r = Invoke-RestMethod "http://127.0.0.1:$Port/v1/chat/completions" -Method Post -ContentType 'application/json; charset=utf-8' `
+         -Headers @{ Authorization = "Bearer $key" } -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 120
+  $text = [string]$r.choices[0].message.content
+} catch { Answer 'ask' 'Qwen could not be reached, so you decide' }
+
+$m = [regex]::Match($text, '(?im)^\s*\**\s*(ALLOW|DENY|ASK)\s*\**\s*[:\-]?\s*(.*)$')
+if (-not $m.Success) { Answer 'ask' 'Qwen gave no clear answer, so you decide' }
+$reason = $m.Groups[2].Value.Trim(); if (-not $reason) { $reason = 'no reason given' }
+switch ($m.Groups[1].Value.ToUpper()) {
+  'ALLOW' { Answer 'allow' $reason }
+  'DENY'  { Answer 'deny'  $reason }
+  default { Answer 'ask'   $reason }
+}
+'@
+function Get-ReadRule([string]$path) {   # a Claude Code Read(...) rule for one file: ~/... under your user folder, else //d/...
+  $full = [IO.Path]::GetFullPath($path); $h = [IO.Path]::GetFullPath($HOME).TrimEnd('\') + '\'
+  if ($full.StartsWith($h, [StringComparison]::OrdinalIgnoreCase)) { return 'Read(~/' + $full.Substring($h.Length).Replace('\', '/') + ')' }
+  return 'Read(//' + $full.Substring(0, 1).ToLower() + $full.Substring(2).Replace('\', '/') + ')'
+}
+function Write-Guard {
+  [IO.File]::WriteAllText($GuardF, $GuardScript + "`r`n", (New-Object Text.UTF8Encoding $false))
+  $hook = [ordered]@{ type = 'command'; command = 'powershell.exe'; args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $GuardF); timeout = 150 }
+  $settings = [ordered]@{
+    hooks = [ordered]@{ PreToolUse = @([ordered]@{ matcher = 'Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit'; hooks = @($hook) }) }
+    # files Claude Code may never read, whatever Qwen says
+    permissions = [ordered]@{ deny = @('Read(~/.ssh/**)', 'Read(~/.aws/**)', 'Read(~/.azure/**)', 'Read(~/.kube/**)', 'Read(~/.git-credentials)',
+      (Get-ReadRule $KeyFile), 'Read(~/AppData/Local/Google/Chrome/User Data/**)', 'Read(~/AppData/Local/Microsoft/Edge/User Data/**)',
+      'Read(~/AppData/Roaming/Mozilla/Firefox/Profiles/**)') }
+  }
+  [IO.File]::WriteAllText($GuardSettingsF, ($settings | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false))
+}
+
+# --- Commands that don't launch --------------------------------------------------------------------------------------
+if ($Stop) { Stop-Basalt; exit 0 }
+if ($Status) {
+  $s = Load-Settings
+  Say "Basalt:     $(if ($s.app) { "$($s.version) in $($s.app)" } else { 'not installed' })"
+  Say "CUDA:       $(Find-CudaBin)"
+  Say "API key:    $(if (Get-ApiKey) { "set ($KeyFile)" } else { 'not set' })"
+  Say "Network:    $(if ($s.network) { "on (port $Port)" } else { 'this PC only' })"
+  Say "Models:     $((Find-Packs | ForEach-Object Name) -join ', ')"
+  $h = Test-Server
+  Say "Server:     $(if ($h) { "running, loaded=$($h.loaded)" } else { 'stopped' })"
+  $p = Get-SetupProblems; Say "Setup:      $(if ($p) { 'needs: ' + ($p -join ', ') } else { 'complete' })"
+  exit 0
+}
+if ($Update) { Stop-Basalt; Install-Basalt -Force; Install-Python; exit 0 }
+
+# --- Setup (skipped when everything is in place) ----------------------------------------------------------------------
+$problems = Get-SetupProblems
+if ($Setup -or $problems) {
+  if ($problems -and -not $Setup) { Say "Setup needed: $($problems -join ', ')" 'DarkGray' }
+  Invoke-Setup -Full:$Setup
+} else {
+  Say "Basalt $((Load-Settings).version) is set up. (Run with -Setup to change the key, network or models.)" 'DarkGray'
+}
+
+# --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
+if ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
+  $harnesses = @('guard', 'skip', 'manual', 'web')
+  $h = Select-Menu 'Which harness?' @(
+    'Claude Code, Qwen checks each command (no prompts for safe work; harmful commands are blocked)',
+    'Claude Code, --dangerously-skip-permissions (never asks; Qwen check still blocks harmful commands)',
+    'Claude Code, asks you before commands (no Qwen check)',
+    "Basalt web chat (Basalt's own chat page, in your browser)") ([Math]::Max(0, [Array]::IndexOf($harnesses, [string](Load-Settings).lastHarness)))
+  if ($h -lt 0) { Say 'Cancelled.'; exit 0 }
+  $Harness = $harnesses[$h]
+}
+Save-Setting lastHarness $Harness
+
+# --- Pick a model from the LM Studio folder ---------------------------------------------------------------------------
+$packs = Find-Packs
+if (-not $packs) {
+  Fail ("No Basalt models (.basalt files) in your LM Studio folder ($(Get-LMStudioFolder)).`n" +
+        "Basalt can't load LM Studio's .gguf files. Run this script with -Setup to download one.")
+}
+$s = Load-Settings
+$labels = @(); $def = 0
+for ($i = 0; $i -lt $packs.Count; $i++) {
+  $p = $packs[$i]
+  $rel = $p.FullName.Substring((Get-LMStudioFolder).Length).TrimStart('\')
+  $label = "{0}  ({1:N1} GB, {2})" -f $p.BaseName, ($p.Length / 1GB), (Split-Path $rel)
+  if ($s.lastModel -eq $p.FullName) { $def = $i; $label += "  $G_DOT last used" }
+  $labels += $label
+}
+$pick = Select-Menu 'Which model should Claude Code use?' $labels $def
+if ($pick -lt 0) { Say 'Cancelled.'; exit 0 }
+$Pack = $packs[$pick].FullName
+Save-Setting lastModel $Pack
+
+$ctxChoices = @(Get-ContextChoices ([IO.Path]::GetFileName($Pack)))
+if ($ctxChoices.Count -gt 1) {
+  $ctxDef = [Math]::Max(0, [Array]::IndexOf($ctxChoices, [int]$(if ($s.lastContext) { $s.lastContext } else { 262144 })))
+  $ctxLabels = @{ 262144 = '256K - recommended'; 524288 = '512K - long sessions, more RAM'; 1048576 = '1M   - the most, slowest to load' }
+  $c = Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) $ctxDef
+  if ($c -lt 0) { Say 'Cancelled.'; exit 0 }
+  $Ctx = $ctxChoices[$c]
+} else { $Ctx = $ctxChoices[0] }
+Save-Setting lastContext $Ctx
+
+# --- Start Basalt (or reuse it if it already serves this model) --------------------------------------------------------
+$s = Load-Settings
+$Key = Get-ApiKey
+$wantHost = if ($s.network) { '0.0.0.0' } else { '127.0.0.1' }
+$running = if (Test-Path $RunF) { Get-Content $RunF -Raw | ConvertFrom-Json } else { $null }
+$health = Test-Server
+$Vision = [IO.Path]::GetFileName($Pack) -match 'Qwen4|Qwen3\.6|Qwen3\.8|Flash-Next|Gemma-4-(26B|31B)'   # packs with an image reader inside
+$reuse = $health -and $running -and $running.model -eq $Pack -and $running.context -eq $Ctx -and $running.host -eq $wantHost -and [bool]$running.vision -eq $Vision -and
+         (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
+
+if ($reuse) {
+  Say ''; Say "Basalt is already serving $([IO.Path]::GetFileName($Pack)); using it." 'Green'
+} else {
+  if ($health -or $running) { Say ''; Say 'Restarting Basalt with the new choice...'; Stop-Basalt; Start-Sleep 2 }
+  $entry = [ordered]@{ model = $Pack; alias = $Alias; gpu = 0; 'max-context' = $Ctx }
+  (Get-PackFlags ([IO.Path]::GetFileName($Pack)) $Pack).GetEnumerator() | ForEach-Object { $entry[$_.Key] = $_.Value }
+  if ($Vision) { $entry['vision'] = 'dynamic' }   # image input; borrows GPU memory only while it reads an image
+  $server = [ordered]@{ port = $Port; host = $wantHost }
+  if ($s.network) { $server['allowed-host'] = @('*') }   # other devices reach it by IP address, not by name
+  $cfg = [ordered]@{ version = 2; models = @($entry); server = $server }
+  [IO.File]::WriteAllText($ConfigF, ($cfg | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))   # Basalt refuses a BOM
+
+  $env:PATH = (Find-CudaBin) + ';' + $env:PATH
+  $exe = Join-Path $s.app 'bin\basalt.exe'
+  Say ''; Say "Loading $([IO.Path]::GetFileName($Pack)) with $($Ctx / 1024)K context (the first load can take a few minutes)..." 'Cyan'
+  $proc = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', "`"$ConfigF`"", '--api-key-file', "`"$KeyFile`"") `
+            -WorkingDirectory $s.app -WindowStyle Hidden -RedirectStandardOutput $LogF -RedirectStandardError $ErrF -PassThru
+  @{ pid = $proc.Id; model = $Pack; context = $Ctx; host = $wantHost; vision = $Vision } | ConvertTo-Json | Set-Content -Encoding utf8 $RunF
+
+  $t0 = Get-Date
+  while ($true) {
+    Start-Sleep 1
+    $secs = [int]((Get-Date) - $t0).TotalSeconds
+    if ($proc.HasExited) {
+      Write-Host ''
+      Say 'Basalt stopped while loading. Last lines of its log:' 'Red'
+      Get-Content $LogF, $ErrF -Tail 25 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }
+      if ($proc.ExitCode -eq -1073741515) { Say 'Exit code 0xC0000135: a CUDA DLL was not found. Reinstall the CUDA 13 toolkit.' 'Yellow' }
+      Remove-Item $RunF -Force -ErrorAction SilentlyContinue
+      Fail "Full logs: $LogF and $ErrF"
+    }
+    $h = Test-Server
+    if ($h -and $h.loaded) { Write-Host ("`r  ready after {0}s            " -f $secs) -ForegroundColor Green; break }
+    Write-Host ("`r  loading... {0}s" -f $secs) -NoNewline
+    if ($secs -gt 1800) { Fail "Basalt did not finish loading in 30 minutes. Logs: $LogF" }
+  }
+}
+
+# --- Basalt web chat -------------------------------------------------------------------------------------------------
+if ($Harness -eq 'web') {
+  $url = "http://127.0.0.1:$Port/"
+  try { Set-Clipboard -Value $Key; $copied = $true } catch { $copied = $false }
+  Say ''; Say "Opening Basalt's chat page: $url" 'Cyan'
+  if ($copied) { Say '  The API key is on your clipboard: paste it (Ctrl+V) when the page asks for it.' 'Yellow' }
+  else         { Say "  When the page asks for the API key, paste the one in $KeyFile." 'Yellow' }
+  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would open $url on $Pack (ctx $Ctx)" } else { Start-Process $url }
+  # Wait for one deliberate key, so a stray Enter (or a key pasted here instead of into the page) can't stop the server
+  Say ''
+  Say 'Basalt keeps running while you chat. Paste the key into the browser page, not here.' 'Green'
+  Say 'When you are done: press S here to stop Basalt, or just close this window to leave it running.' 'Gray'
+  while ($true) {
+    if ($script:TestQueue.Count) { $k = [string]$script:TestQueue.Dequeue() }
+    elseif ($env:BASALT_TEST_INPUT -or [Console]::IsInputRedirected) { exit 0 }   # test keys used up, or no keyboard
+    else { $k = [string][Console]::ReadKey($true).KeyChar }
+    if ($k -match '^[sS]$') { Stop-Basalt; break }
+  }
+  exit 0
+}
+
+# --- Claude Code on Basalt ---------------------------------------------------------------------------------------------
+# Drop variables that would send this Claude Code to Anthropic or to the desktop app instead of Basalt.
+$drop = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE)' } | ForEach-Object Name)
+foreach ($n in $drop) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
+$env:CLAUDE_CONFIG_DIR = Join-Path $HOME '.claude-basalt'     # its own settings, so your normal Claude Code is untouched
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$Port"
+$env:ANTHROPIC_AUTH_TOKEN = $Key
+foreach ($v in 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL') {
+  Set-Item "Env:$v" $Alias
+}
+$env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string][int]($Ctx * 0.92)
+$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$Ctx   # no output cap of its own: a reply can use whatever context is left
+$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+$env:API_TIMEOUT_MS = '900000'
+
+if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start claude in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
+
+New-Item -ItemType Directory -Force $WorkDir | Out-Null
+Set-Location $WorkDir
+Say ''; Say "Starting Claude Code in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+if ($Harness -eq 'guard') {
+  Write-Guard; $env:BASALT_WORKDIR = $WorkDir
+  Say "Qwen checks every command and every file change outside this folder. Its decisions are logged in $GuardLog" 'Green'
+  Say ''
+  & claude --settings $GuardSettingsF @ClaudeArgs
+} elseif ($Harness -eq 'skip') {
+  Write-Guard; $env:BASALT_WORKDIR = $WorkDir
+  Say 'Permission prompts are OFF (--dangerously-skip-permissions): Claude Code runs everything without asking.' 'Yellow'
+  Say "Qwen still checks commands and blocks the ones it judges harmful. Log: $GuardLog" 'Yellow'
+  Say ''
+  & claude --dangerously-skip-permissions --settings $GuardSettingsF @ClaudeArgs
+} else {
+  Say ''
+  & claude @ClaudeArgs
+}
+
+$after = Select-Menu 'Claude Code closed. Keep Basalt running?' @(
+  'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
+if ($after -eq 0) { Stop-Basalt }
