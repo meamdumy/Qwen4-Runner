@@ -72,3 +72,8 @@ You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `
   78 tokens/s with the model's built-in MTP drafter.
 
 This project isn't affiliated with Basalt, Qwen, NVIDIA or Anthropic.
+
+## License
+
+[MIT](LICENSE). The license covers this script only. Basalt, the model and the other software that setup downloads
+each come with their own licenses.
