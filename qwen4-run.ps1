@@ -19,7 +19,9 @@
 #   qwen4-run.ps1 -Claude    skip the harness question and open Claude Code with the Qwen safety check
 #   qwen4-run.ps1 -Manual    skip the harness question and open Claude Code that asks before commands (no Qwen check)
 #   qwen4-run.ps1 -SkipPermissions   Claude Code with --dangerously-skip-permissions (never asks; Qwen check stays on)
-# Anything else is passed to claude, e.g.  qwen4-run.ps1 --continue
+#   qwen4-run.ps1 -Hermes    skip the harness question and open Hermes Agent (Nous Research) on Qwen; installs it the first time
+#   qwen4-run.ps1 -Hermes -SkipPermissions   Hermes Agent with --yolo (never asks before commands)
+# Anything else is passed to claude (or hermes chat), e.g.  qwen4-run.ps1 --continue
 [CmdletBinding()]
 param(
   [switch]$Setup,
@@ -27,6 +29,7 @@ param(
   [switch]$Claude,
   [switch]$Manual,
   [switch]$SkipPermissions,
+  [switch]$Hermes,
   [switch]$Update,
   [switch]$Stop,
   [switch]$Status,
@@ -308,6 +311,49 @@ function Install-ClaudeCode {
   Say '  done' 'Green'
 }
 
+# Hermes Agent (Nous Research): installed only when you first pick it, with its own official installer
+$HermesInstaller = 'https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1'
+function Find-Hermes {
+  $c = Get-Command hermes -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($c) { return $c.Source }
+  foreach ($n in 'hermes.exe', 'hermes.cmd') { $p = Join-Path $env:LOCALAPPDATA "hermes\bin\$n"; if (Test-Path $p) { return $p } }
+  return $null
+}
+
+function Install-Hermes {
+  $h = Find-Hermes; if ($h) { return $h }
+  $manual = "In PowerShell run:  iex (irm $HermesInstaller)"
+  Confirm-Install "Hermes Agent (Nous Research's official installer from GitHub; it brings its own Python, Git and tools)" $manual
+  Say 'Installing Hermes Agent (a few minutes)...' 'Cyan'
+  # -NonInteractive skips Hermes's own provider questions (this script points it at Basalt); no background service
+  & powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm '$HermesInstaller'))) -NonInteractive -NoGatewayService" | Out-Host
+  $bin = Join-Path $env:LOCALAPPDATA 'hermes\bin'; if ($env:PATH -notlike "*$bin*") { $env:PATH = "$bin;$env:PATH" }
+  $h = Find-Hermes
+  if (-not $h) { Fail "Hermes Agent did not install (see above). $manual" }
+  Say '  done' 'Green'
+  return $h
+}
+
+# Points Hermes's own config at Basalt, unless Hermes is already set up for another provider: then the launch passes
+# Basalt's address on the command line only and leaves that setup alone. Returns $true when the config points at Basalt.
+function Set-HermesModel([string]$hermes, [int]$ctx) {
+  $url = "http://127.0.0.1:$Port/v1"
+  $get = { param($k) $ErrorActionPreference = 'Continue'; & $hermes config get $k 2>$null | Select-Object -Last 1 }   # an unset key is an error
+  $prov = "$(& $get 'model.provider')".Trim(); $base = "$(& $get 'model.base_url')".Trim().TrimEnd('/')
+  $mine = $prov -match 'custom' -and $base -match [regex]::Escape($url)
+  if (-not $mine -and $prov -and $prov -notmatch 'not set|^auto$') { return $false }
+  if ($mine -and [int](Load-Settings).hermesContext -eq $ctx) { return $true }
+  Say 'Pointing Hermes Agent at Basalt...' 'Cyan'
+  # key_env: Hermes reads the key from this variable, which is set only while it runs, so the key is not copied anywhere
+  foreach ($kv in @(@('model.provider', 'custom'), @('model.base_url', $url), @('model.default', $Alias),
+                    @('model.key_env', 'QWEN4_RUNNER_API_KEY'), @('model.context_length', [string]$ctx))) {
+    & $hermes config set $kv[0] $kv[1] | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "Could not set $($kv[0]) in Hermes's config. Run:  hermes config set $($kv[0]) $($kv[1])" }
+  }
+  Save-Setting hermesContext $ctx
+  return $true
+}
+
 function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
 
 function Test-Server {   # returns the /health object, or $null if nothing answers
@@ -525,7 +571,7 @@ function Install-Shortcut {
   }
   $old = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Claude Code (Basalt).lnk'
   if (Test-Path $old) { Remove-Item $old -Force }
-  Say "Desktop shortcuts: Basalt (asks Claude Code or web chat) and Basalt Chat  (run $installed)" 'Green'
+  Say "Desktop shortcuts: Basalt (asks Claude Code, Hermes or web chat) and Basalt Chat  (run $installed)" 'Green'
 }
 
 function Invoke-Setup([switch]$Full) {
@@ -696,17 +742,21 @@ if ($Setup -or $problems) {
 }
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
-if ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
-  $harnesses = @('guard', 'skip', 'manual', 'web')
+if ($Hermes) { $Harness = if ($SkipPermissions) { 'hermes-yolo' } else { 'hermes' } }
+elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
+  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'web')
   $h = Select-Menu 'Which harness?' @(
     'Claude Code, Qwen checks each command (no prompts for safe work; harmful commands are blocked)',
     'Claude Code, --dangerously-skip-permissions (never asks; Qwen check still blocks harmful commands)',
     'Claude Code, asks you before commands (no Qwen check)',
+    'Hermes Agent (Nous Research): Qwen rates risky commands, asks you when unsure (installs the first time)',
+    'Hermes Agent, --yolo (never asks before commands; Hermes still refuses its hard-blocked list)',
     "Basalt web chat (Basalt's own chat page, in your browser)") ([Math]::Max(0, [Array]::IndexOf($harnesses, [string](Load-Settings).lastHarness)))
   if ($h -lt 0) { Say 'Cancelled.'; exit 0 }
   $Harness = $harnesses[$h]
 }
 Save-Setting lastHarness $Harness
+if ($Harness -like 'hermes*') { $HermesExe = Install-Hermes }
 
 # --- Pick a model from the LM Studio folder ---------------------------------------------------------------------------
 $packs = Find-Packs
@@ -723,7 +773,7 @@ for ($i = 0; $i -lt $packs.Count; $i++) {
   if ($s.lastModel -eq $p.FullName) { $def = $i; $label += "  $G_DOT last used" }
   $labels += $label
 }
-$pick = Select-Menu 'Which model should Claude Code use?' $labels $def
+$pick = Select-Menu 'Which model?' $labels $def
 if ($pick -lt 0) { Say 'Cancelled.'; exit 0 }
 $Pack = $packs[$pick].FullName
 Save-Setting lastModel $Pack
@@ -804,6 +854,29 @@ if ($Harness -eq 'web') {
     else { $k = [string][Console]::ReadKey($true).KeyChar }
     if ($k -match '^[sS]$') { Stop-Basalt; break }
   }
+  exit 0
+}
+
+# --- Hermes Agent on Basalt --------------------------------------------------------------------------------------------
+if ($Harness -like 'hermes*') {
+  $inConfig = Set-HermesModel $HermesExe $Ctx
+  $env:QWEN4_RUNNER_API_KEY = $Key   # read by Hermes through model.key_env; only lives as long as this window
+  $hargs = @('chat', '--in', $WorkDir)
+  if (-not $inConfig) {   # Hermes is set up for another provider: use Basalt for this launch only
+    $hargs += @('--provider', 'custom', '--base-url', "http://127.0.0.1:$Port/v1", '--api-key', $Key, '-m', $Alias)
+  }
+  if ($Harness -eq 'hermes-yolo') { $hargs += '--yolo' }
+  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start hermes $((@($hargs) -replace [regex]::Escape($Key), '<key>') -join ' ') on $Pack (ctx $Ctx)"; exit 0 }
+  New-Item -ItemType Directory -Force $WorkDir | Out-Null
+  Set-Location $WorkDir
+  Say ''; Say "Starting Hermes Agent in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+  if ($Harness -eq 'hermes-yolo') { Say 'Approval prompts are OFF (--yolo): Hermes runs commands without asking.' 'Yellow' }
+  else { Say 'Hermes asks Qwen how risky each command is: low-risk ones run, dangerous ones are refused, unclear ones ask you.' 'Green' }
+  Say ''
+  & $HermesExe @hargs @ClaudeArgs
+  $after = Select-Menu 'Hermes closed. Keep Basalt running?' @(
+    'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
+  if ($after -eq 0) { Stop-Basalt }
   exit 0
 }
 

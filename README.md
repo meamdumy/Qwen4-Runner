@@ -1,7 +1,8 @@
 # Qwen4-Runner
 
 One PowerShell script that runs Qwen4 35B-A3B locally with [Basalt](https://github.com/jesdga95/basalt) on an
-RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-code) or in Basalt's own web chat.
+RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-code),
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) or Basalt's own web chat.
 
 The first run sets everything up, asking before each install. Later runs skip setup and go straight to the menu.
 
@@ -21,6 +22,8 @@ Setup installs everything else for you:
 - Claude Code, if you don't have it
 - The model, about 30 GB, saved in LM Studio's models folder
 - The DFlash 2 drafter, which makes generation faster, especially for code
+
+Hermes Agent is installed only the first time you pick it, with Nous Research's official installer.
 
 ## Install
 
@@ -52,9 +55,15 @@ The **Basalt** shortcut asks which of these you want:
    - deleting whole drives or the user folder
 2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs.
 3. **Claude Code that asks before commands.** This is Claude Code's normal behavior, with no Qwen check.
-4. **Basalt's web chat** in your browser.
+4. **Hermes Agent.** Hermes uses its own "smart" approvals: Qwen rates each risky command. Low-risk commands run,
+   dangerous ones are refused, and unclear ones ask you. If Hermes is already set up for another provider, that setup
+   is left alone and Basalt is used for that launch only.
+5. **Hermes Agent with `--yolo`.** It never asks before commands. Hermes still refuses its own hard-blocked list,
+   such as formatting a drive.
+6. **Basalt's web chat** in your browser.
 
-You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual` or `-Web`. Other options:
+You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
+(`-Hermes -SkipPermissions` for `--yolo`) or `-Web`. Other options:
 
 - `-Status` shows what is installed and running.
 - `-Stop` stops the server and frees the GPU.
@@ -71,7 +80,7 @@ You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `
 - Speeds measured on an RTX 5060 Ti 8 GB at 256K context: about 85 tokens/s with DFlash 2 (93 for code), and
   78 tokens/s with the model's built-in MTP drafter.
 
-This project isn't affiliated with Basalt, Qwen, NVIDIA or Anthropic.
+This project isn't affiliated with Basalt, Qwen, NVIDIA, Nous Research or Anthropic.
 
 ## License
 
