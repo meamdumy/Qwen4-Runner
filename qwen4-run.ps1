@@ -7,7 +7,8 @@
 # First run, from the folder you saved this file in (right-click the folder background > Open in Terminal):
 #   Unblock-File .\qwen4-run.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
-# Setup then makes "Basalt" and "Basalt Chat" desktop shortcuts; use those afterwards.
+# Setup then makes desktop shortcuts; use those afterwards: "Basalt" (asks which harness), "Claude Code + Basalt",
+# "Hermes + Basalt" and "Basalt Chat" (the web chat).
 # The first run asks where to make the Qwen4-Runner folder that holds everything; models go in LM Studio's models folder. Claude Code works in Documents\Claude-work.
 #
 #   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
@@ -555,23 +556,31 @@ function Add-Dflash2([string]$pack) {
   Say "  done. To undo it later:  & '$py' '$conv' --roll-back --into '$pack' --undo-dir '$undo'" 'Green'
 }
 
-function Install-Shortcut {
+# Desktop shortcuts: "Basalt" asks which harness; the others start Basalt and go straight to one harness
+$Shortcuts = @(
+  @{ Name = 'Basalt';               Extra = '';         Icon = 'cmd.exe,0' },
+  @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24' },
+  @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27' },
+  @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' }
+)
+function Get-ShortcutPath([string]$name) { Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk" }
+
+function Install-Shortcut([switch]$Quiet) {
   # keep a copy of this script next to Basalt, so the shortcut does not depend on where it was downloaded
   $installed = Join-Path $Root 'qwen4-run.ps1'
   if ($PSCommandPath -and ((Resolve-Path $PSCommandPath).Path -ne $installed)) { Copy-Item $PSCommandPath $installed -Force }
   $ws = New-Object -ComObject WScript.Shell
-  # "Basalt" asks which harness; "Basalt Chat" goes straight to the web chat
-  foreach ($s in @(@{ Name = 'Basalt'; Extra = ''; Icon = 'cmd.exe,0' }, @{ Name = 'Basalt Chat'; Extra = ' -Web'; Icon = 'shell32.dll,13' })) {
-    $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$($s.Name).lnk"))
+  foreach ($s in $Shortcuts) {
+    $sc = $ws.CreateShortcut((Get-ShortcutPath $s.Name))
     $sc.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$installed`"$($s.Extra)"
     $sc.WorkingDirectory = $WorkDir
     $sc.IconLocation = "$env:SystemRoot\System32\$($s.Icon)"
     $sc.Save()
   }
-  $old = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Claude Code (Basalt).lnk'
+  $old = Get-ShortcutPath 'Claude Code (Basalt)'
   if (Test-Path $old) { Remove-Item $old -Force }
-  Say "Desktop shortcuts: Basalt (asks Claude Code, Hermes or web chat) and Basalt Chat  (run $installed)" 'Green'
+  if (-not $Quiet) { Say "Desktop shortcuts: $(($Shortcuts | ForEach-Object { $_.Name }) -join ', ')  (they run $installed)" 'Green' }
 }
 
 function Invoke-Setup([switch]$Full) {
@@ -739,6 +748,9 @@ if ($Setup -or $problems) {
   Invoke-Setup -Full:$Setup
 } else {
   Say "Basalt $((Load-Settings).version) is set up. (Run with -Setup to change the key, network or models.)" 'DarkGray'
+  # installs made before a shortcut was added get it now
+  $missing = @($Shortcuts | Where-Object { -not (Test-Path (Get-ShortcutPath $_.Name)) } | ForEach-Object { $_.Name })
+  if ($missing -and -not $env:BASALT_DRY_RUN) { Install-Shortcut -Quiet; Say "Added desktop shortcuts: $($missing -join ', ')" 'Green' }
 }
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
@@ -759,7 +771,7 @@ Save-Setting lastHarness $Harness
 if ($Harness -like 'hermes*') { $HermesExe = Install-Hermes }
 
 # --- Pick a model from the LM Studio folder ---------------------------------------------------------------------------
-$packs = Find-Packs
+$packs = @(Find-Packs)
 if (-not $packs) {
   Fail ("No Basalt models (.basalt files) in your LM Studio folder ($(Get-LMStudioFolder)).`n" +
         "Basalt can't load LM Studio's .gguf files. Run this script with -Setup to download one.")
@@ -773,7 +785,7 @@ for ($i = 0; $i -lt $packs.Count; $i++) {
   if ($s.lastModel -eq $p.FullName) { $def = $i; $label += "  $G_DOT last used" }
   $labels += $label
 }
-$pick = Select-Menu 'Which model?' $labels $def
+$pick = if ($packs.Count -eq 1) { 0 } else { Select-Menu 'Which model?' $labels $def }   # only one: nothing to ask
 if ($pick -lt 0) { Say 'Cancelled.'; exit 0 }
 $Pack = $packs[$pick].FullName
 Save-Setting lastModel $Pack

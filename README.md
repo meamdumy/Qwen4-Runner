@@ -33,11 +33,15 @@ Open PowerShell in the folder where you want to keep the script, then run:
 irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 ```
 
-Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates two desktop
+Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates four desktop
 shortcuts:
 
 - **Basalt** asks which way to run the model.
+- **Claude Code + Basalt** starts Basalt and opens Claude Code with the Qwen check.
+- **Hermes + Basalt** starts Basalt and opens Hermes Agent. It installs Hermes the first time.
 - **Basalt Chat** opens the web chat directly.
+
+If you installed before a shortcut existed, the next launch adds the missing ones.
 
 If you downloaded the file from the browser instead, run `Unblock-File .\qwen4-run.ps1` once before starting it.
 
