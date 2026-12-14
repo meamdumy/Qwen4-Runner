@@ -23,7 +23,7 @@
 #   qwen4-run.ps1 -Hermes    skip the harness question and open Hermes Agent (Nous Research) on Qwen; installs it the first time
 #   qwen4-run.ps1 -Hermes -SkipPermissions   Hermes Agent with --yolo (never asks before commands)
 # Anything else is passed to claude (or hermes chat), e.g.  qwen4-run.ps1 --continue
-[CmdletBinding()]
+# Not [CmdletBinding()]: PowerShell's own common options would swallow short flags like claude's -p (as -PipelineVariable)
 param(
   [switch]$Setup,
   [switch]$Web,
@@ -33,9 +33,9 @@ param(
   [switch]$Hermes,
   [switch]$Update,
   [switch]$Stop,
-  [switch]$Status,
-  [Parameter(ValueFromRemainingArguments = $true)] [string[]]$ClaudeArgs
+  [switch]$Status
 )
+$ClaudeArgs = @($args)   # everything else goes to claude (or hermes chat)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
