@@ -358,7 +358,12 @@ function Set-HermesModel([string]$hermes, [int]$ctx) {
 $OpenCodeZip = 'https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-' + $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }) + '.zip'
 function Find-OpenCode {
   $c = Get-Command opencode -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($c) { return $c.Source }
+  if ($c) {
+    # npm's opencode.cmd goes through cmd.exe, which mangles prompts with quotes, & or |: use the real exe behind it
+    $exe = Join-Path (Split-Path $c.Source) 'node_modules\@opencode\cli\bin\opencode.exe'
+    if ($c.Source -like '*.cmd' -and (Test-Path $exe)) { return $exe }
+    return $c.Source
+  }
   foreach ($p in @((Join-Path $Root 'opencode\opencode.exe'), (Join-Path $HOME '.opencode\bin\opencode.exe'), (Join-Path $env:APPDATA 'npm\opencode.cmd'))) {
     if (Test-Path $p) { return $p }
   }
@@ -400,15 +405,16 @@ function Install-OpenCode {
 # OpenCode 2 and OpenCode 1 use different config keys; the installed version decides which are written.
 $OpenCodeMark = '// Written by qwen4-run.ps1 for OpenCode on Basalt'
 function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$name) {
+  $ver = "$(& { $ErrorActionPreference = 'Continue'; & $opencode --version 2>$null } | Select-Object -First 1)".Trim()   # "opencode v2.5.1"
+  $script:OpenCodeV1 = $ver -match '(^|\s)v?1\.\d'
   $f = Join-Path $WorkDir '.opencode\opencode.jsonc'
   if ((Test-Path $f) -and -not ([string](Get-Content $f -TotalCount 1)).StartsWith($OpenCodeMark)) {
     Say "Leaving your own $f as it is (it decides OpenCode's model and permissions in $WorkDir)." 'Yellow'
     return
   }
-  $ver = "$(& { $ErrorActionPreference = 'Continue'; & $opencode --version 2>$null } | Select-Object -First 1)".Trim()
   $url = "http://127.0.0.1:$Port/v1"
   $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = 65536 } }
-  if ($ver -match '^v?1\.') {
+  if ($script:OpenCodeV1) {
     $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
       provider = [ordered]@{ basalt = [ordered]@{ npm = '@ai-sdk/openai-compatible'; name = 'Basalt (local)'
         options = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
@@ -423,7 +429,7 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
       permissions = $rules }
   }
   New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
-  $text = "$OpenCodeMark (OpenCode $(if ($ver) { $ver } else { 'version unknown' })); rewritten at each launch. Delete it to stop.`r`n" + ($cfg | ConvertTo-Json -Depth 8)
+  $text = "$OpenCodeMark ($(if ($ver) { $ver } else { 'OpenCode version unknown' })); rewritten at each launch. Delete it to stop.`r`n" + ($cfg | ConvertTo-Json -Depth 8)
   [IO.File]::WriteAllText($f, $text, (New-Object Text.UTF8Encoding $false))
 }
 
@@ -974,13 +980,21 @@ if ($Harness -like 'opencode*') {
   New-Item -ItemType Directory -Force $WorkDir | Out-Null
   Set-OpenCodeConfig $OpenCodeExe $Ctx ($Harness -eq 'opencode') ([IO.Path]::GetFileNameWithoutExtension($Pack))
   $env:QWEN4_RUNNER_API_KEY = $Key   # read by OpenCode through {env:...}; only lives as long as this window
-  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start $OpenCodeExe $($ClaudeArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
+  # OpenCode 2: --standalone runs its own server from this window, so it sees the key (a background service started
+  # earlier would not); --auto approves everything that is not explicitly denied
+  $flags = @()
+  if (-not $script:OpenCodeV1) {
+    $flags += '--standalone'
+    if ($Harness -eq 'opencode-yolo' -and ($ClaudeArgs.Count -eq 0 -or "$($ClaudeArgs[0])" -match '^(-|run$)')) { $flags += '--auto' }
+  }
+  $ocArgs = if ($ClaudeArgs.Count -and "$($ClaudeArgs[0])" -notmatch '^-') { @($ClaudeArgs[0]) + $flags + @($ClaudeArgs | Select-Object -Skip 1) } else { $flags + $ClaudeArgs }
+  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start opencode $($ocArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
   Set-Location $WorkDir
   Say ''; Say "Starting OpenCode in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
   if ($Harness -eq 'opencode-yolo') { Say 'Approval prompts are OFF: OpenCode runs commands and edits files without asking.' 'Yellow' }
   else { Say 'OpenCode asks you before it runs a command or changes a file.' 'Green' }
   Say ''
-  & $OpenCodeExe @ClaudeArgs
+  & $OpenCodeExe @ocArgs
   $after = Select-Menu 'OpenCode closed. Keep Basalt running?' @(
     'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
   if ($after -eq 0) { Stop-Basalt }
