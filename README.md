@@ -2,7 +2,8 @@
 
 One PowerShell script that runs Qwen4 35B-A3B locally with [Basalt](https://github.com/jesdga95/basalt) on an
 RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-code),
-[Hermes Agent](https://github.com/NousResearch/hermes-agent) or Basalt's own web chat.
+[Hermes Agent](https://github.com/NousResearch/hermes-agent), [OpenCode](https://github.com/anomalyco/opencode) or Basalt's
+own web chat.
 
 The first run sets everything up, asking before each install. Later runs skip setup and go straight to the menu.
 
@@ -23,7 +24,9 @@ Setup installs everything else for you:
 - The model, about 30 GB, saved in LM Studio's models folder
 - The DFlash 2 drafter, which makes generation faster, especially for code
 
-Hermes Agent is installed only the first time you pick it, with Nous Research's official installer.
+Hermes Agent and OpenCode are installed only the first time you pick them: Hermes with Nous Research's official
+installer, and OpenCode with its official npm package (`@opencode/cli`), or its official Windows download if Node.js
+isn't installed.
 
 ## Install
 
@@ -33,12 +36,13 @@ Open PowerShell in the folder where you want to keep the script, then run:
 irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 ```
 
-Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates four desktop
+Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates five desktop
 shortcuts:
 
 - **Basalt** asks which way to run the model.
 - **Claude Code + Basalt** starts Basalt and opens Claude Code with the Qwen check.
 - **Hermes + Basalt** starts Basalt and opens Hermes Agent. It installs Hermes the first time.
+- **OpenCode + Basalt** starts Basalt and opens OpenCode. It installs OpenCode the first time.
 - **Basalt Chat** opens the web chat directly.
 
 If you installed before a shortcut existed, the next launch adds the missing ones.
@@ -64,10 +68,14 @@ The **Basalt** shortcut asks which of these you want:
    is left alone and Basalt is used for that launch only.
 5. **Hermes Agent with `--yolo`.** It never asks before commands. Hermes still refuses its own hard-blocked list,
    such as formatting a drive.
-6. **Basalt's web chat** in your browser.
+6. **OpenCode.** It asks you before it runs a command or changes a file. The script points OpenCode at Basalt with a
+   project config in `Documents\Claude-work\.opencode\opencode.jsonc`, so your global OpenCode setup is not changed.
+   If you put your own config at that path, the script leaves it alone.
+7. **OpenCode that never asks.** This is OpenCode's own default: it runs commands and edits files freely.
+8. **Basalt's web chat** in your browser.
 
 You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
-(`-Hermes -SkipPermissions` for `--yolo`) or `-Web`. Other options:
+(`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts) or `-Web`. Other options:
 
 - `-Status` shows what is installed and running.
 - `-Stop` stops the server and frees the GPU.
@@ -84,7 +92,7 @@ You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `
 - Speeds measured on an RTX 5060 Ti 8 GB at 256K context: about 85 tokens/s with DFlash 2 (93 for code), and
   78 tokens/s with the model's built-in MTP drafter.
 
-This project isn't affiliated with Basalt, Qwen, NVIDIA, Nous Research or Anthropic.
+This project isn't affiliated with Basalt, Qwen, NVIDIA, Nous Research, OpenCode or Anthropic.
 
 ## License
 

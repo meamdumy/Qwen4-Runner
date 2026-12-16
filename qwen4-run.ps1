@@ -8,7 +8,7 @@
 #   Unblock-File .\qwen4-run.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 # Setup then makes desktop shortcuts; use those afterwards: "Basalt" (asks which harness), "Claude Code + Basalt",
-# "Hermes + Basalt" and "Basalt Chat" (the web chat).
+# "Hermes + Basalt", "OpenCode + Basalt" and "Basalt Chat" (the web chat).
 # The first run asks where to make the Qwen4-Runner folder that holds everything; models go in LM Studio's models folder. Claude Code works in Documents\Claude-work.
 #
 #   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
@@ -22,20 +22,18 @@
 #   qwen4-run.ps1 -SkipPermissions   Claude Code with --dangerously-skip-permissions (never asks; Qwen check stays on)
 #   qwen4-run.ps1 -Hermes    skip the harness question and open Hermes Agent (Nous Research) on Qwen; installs it the first time
 #   qwen4-run.ps1 -Hermes -SkipPermissions   Hermes Agent with --yolo (never asks before commands)
-# Anything else is passed to claude (or hermes chat), e.g.  qwen4-run.ps1 --continue
-# Not [CmdletBinding()]: PowerShell's own common options would swallow short flags like claude's -p (as -PipelineVariable)
-param(
-  [switch]$Setup,
-  [switch]$Web,
-  [switch]$Claude,
-  [switch]$Manual,
-  [switch]$SkipPermissions,
-  [switch]$Hermes,
-  [switch]$Update,
-  [switch]$Stop,
-  [switch]$Status
-)
-$ClaudeArgs = @($args)   # everything else goes to claude (or hermes chat)
+#   qwen4-run.ps1 -OpenCode  skip the harness question and open OpenCode on Qwen (asks before commands and file changes);
+#                            installs it the first time
+#   qwen4-run.ps1 -OpenCode -SkipPermissions   OpenCode that never asks (its own default)
+# Anything else is passed to claude (or hermes chat, or opencode), e.g.  qwen4-run.ps1 --continue
+# The options are read by hand, not with param(): PowerShell would take short flags meant for claude, hermes or opencode
+# as its own (-p as -PipelineVariable) or as the start of one of these names (-c as -Claude, -m as -Manual).
+$OwnSwitches = @('Setup', 'Web', 'Claude', 'Manual', 'SkipPermissions', 'Hermes', 'OpenCode', 'Update', 'Stop', 'Status')
+foreach ($n in $OwnSwitches) { Set-Variable $n $false }
+$ClaudeArgs = @(foreach ($a in $args) {   # everything else goes to claude (or hermes chat, or opencode)
+  $own = if ("$a" -match '^-([A-Za-z]+)$') { $OwnSwitches | Where-Object { $_ -eq $Matches[1] } }
+  if ($own) { Set-Variable $own $true } else { $a }
+})
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -355,6 +353,80 @@ function Set-HermesModel([string]$hermes, [int]$ctx) {
   return $true
 }
 
+# OpenCode (anomalyco/opencode): installed only when you first pick it, from its official npm package or, without
+# Node.js, its official Windows release
+$OpenCodeZip = 'https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-' + $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }) + '.zip'
+function Find-OpenCode {
+  $c = Get-Command opencode -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($c) { return $c.Source }
+  foreach ($p in @((Join-Path $Root 'opencode\opencode.exe'), (Join-Path $HOME '.opencode\bin\opencode.exe'), (Join-Path $env:APPDATA 'npm\opencode.cmd'))) {
+    if (Test-Path $p) { return $p }
+  }
+  return $null
+}
+
+function Install-OpenCode {
+  $o = Find-OpenCode; if ($o) { return $o }
+  $ErrorActionPreference = 'Continue'   # npm and curl report progress on stderr
+  if (Get-Command npm -ErrorAction SilentlyContinue) {
+    $manual = 'In PowerShell run:  npm install -g @opencode/cli'
+    Confirm-Install "OpenCode (its official npm package, @opencode/cli)" $manual
+    Say 'Installing OpenCode...' 'Cyan'
+    & npm install -g '@opencode/cli@latest' | Out-Host
+    $bin = "$(& npm prefix -g)".Trim(); if ($bin -and $env:PATH -notlike "*$bin*") { $env:PATH = "$bin;$env:PATH" }
+  } else {
+    $dest = Join-Path $Root 'opencode'
+    $manual = "Download $OpenCodeZip and unzip opencode.exe into $dest"
+    Confirm-Install "OpenCode (its official Windows release from opencode.ai, kept in $dest)" $manual
+    Say 'Downloading OpenCode...' 'Cyan'
+    $dl = Join-Path $Root ("downloads\" + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force $dl | Out-Null
+    & curl.exe -L --fail --progress-bar -o (Join-Path $dl 'opencode.zip') $OpenCodeZip
+    if ($LASTEXITCODE -ne 0) { Fail "The download failed. $manual" }
+    Expand-Archive (Join-Path $dl 'opencode.zip') -DestinationPath (Join-Path $dl 'x') -Force
+    $exe = Get-ChildItem (Join-Path $dl 'x') -Recurse -Filter 'opencode.exe' | Select-Object -First 1
+    if (-not $exe) { Fail "The download has no opencode.exe in it. $manual" }
+    New-Item -ItemType Directory -Force $dest | Out-Null
+    Move-Item $exe.FullName (Join-Path $dest 'opencode.exe') -Force
+    Remove-Item $dl -Recurse -Force
+  }
+  $o = Find-OpenCode
+  if (-not $o) { Fail "OpenCode did not install (see above). $manual" }
+  Say '  done' 'Green'
+  return $o
+}
+
+# Points OpenCode at Basalt with a project config in the work folder (.opencode\opencode.jsonc), which OpenCode reads on
+# top of your own global config there and nowhere else. The key comes from a variable set only while OpenCode runs.
+# OpenCode 2 and OpenCode 1 use different config keys; the installed version decides which are written.
+$OpenCodeMark = '// Written by qwen4-run.ps1 for OpenCode on Basalt'
+function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$name) {
+  $f = Join-Path $WorkDir '.opencode\opencode.jsonc'
+  if ((Test-Path $f) -and -not ([string](Get-Content $f -TotalCount 1)).StartsWith($OpenCodeMark)) {
+    Say "Leaving your own $f as it is (it decides OpenCode's model and permissions in $WorkDir)." 'Yellow'
+    return
+  }
+  $ver = "$(& { $ErrorActionPreference = 'Continue'; & $opencode --version 2>$null } | Select-Object -First 1)".Trim()
+  $url = "http://127.0.0.1:$Port/v1"
+  $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = 65536 } }
+  if ($ver -match '^v?1\.') {
+    $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
+      provider = [ordered]@{ basalt = [ordered]@{ npm = '@ai-sdk/openai-compatible'; name = 'Basalt (local)'
+        options = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
+      permission = [ordered]@{ bash = $(if ($ask) { 'ask' } else { 'allow' }); edit = $(if ($ask) { 'ask' } else { 'allow' }) } }
+  } else {
+    $rules = if ($ask) { @([ordered]@{ action = 'shell'; resource = '*'; effect = 'ask' }, [ordered]@{ action = 'edit'; resource = '*'; effect = 'ask' }) }
+             else      { @([ordered]@{ action = '*'; resource = '*'; effect = 'allow' }) }
+    $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
+      providers = [ordered]@{ basalt = [ordered]@{ name = 'Basalt (local)'; env = @('QWEN4_RUNNER_API_KEY')
+        package = '@opencode/ai/providers/openai-compatible'
+        settings = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
+      permissions = $rules }
+  }
+  New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+  $text = "$OpenCodeMark (OpenCode $(if ($ver) { $ver } else { 'version unknown' })); rewritten at each launch. Delete it to stop.`r`n" + ($cfg | ConvertTo-Json -Depth 8)
+  [IO.File]::WriteAllText($f, $text, (New-Object Text.UTF8Encoding $false))
+}
+
 function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
 
 function Test-Server {   # returns the /health object, or $null if nothing answers
@@ -561,6 +633,7 @@ $Shortcuts = @(
   @{ Name = 'Basalt';               Extra = '';         Icon = 'cmd.exe,0' },
   @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24' },
   @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27' },
+  @{ Name = 'OpenCode + Basalt';    Extra = ' -OpenCode'; Icon = 'shell32.dll,165' },
   @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' }
 )
 function Get-ShortcutPath([string]$name) { Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk" }
@@ -755,20 +828,24 @@ if ($Setup -or $problems) {
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
 if ($Hermes) { $Harness = if ($SkipPermissions) { 'hermes-yolo' } else { 'hermes' } }
+elseif ($OpenCode) { $Harness = if ($SkipPermissions) { 'opencode-yolo' } else { 'opencode' } }
 elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
-  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'web')
+  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'web')
   $h = Select-Menu 'Which harness?' @(
     'Claude Code, Qwen checks each command (no prompts for safe work; harmful commands are blocked)',
     'Claude Code, --dangerously-skip-permissions (never asks; Qwen check still blocks harmful commands)',
     'Claude Code, asks you before commands (no Qwen check)',
     'Hermes Agent (Nous Research): Qwen rates risky commands, asks you when unsure (installs the first time)',
     'Hermes Agent, --yolo (never asks before commands; Hermes still refuses its hard-blocked list)',
+    'OpenCode: asks you before commands and file changes (installs the first time)',
+    'OpenCode, never asks (OpenCode''s own default: runs commands and edits files freely)',
     "Basalt web chat (Basalt's own chat page, in your browser)") ([Math]::Max(0, [Array]::IndexOf($harnesses, [string](Load-Settings).lastHarness)))
   if ($h -lt 0) { Say 'Cancelled.'; exit 0 }
   $Harness = $harnesses[$h]
 }
 Save-Setting lastHarness $Harness
 if ($Harness -like 'hermes*') { $HermesExe = Install-Hermes }
+if ($Harness -like 'opencode*') { $OpenCodeExe = Install-OpenCode }
 
 # --- Pick a model from the LM Studio folder ---------------------------------------------------------------------------
 $packs = @(Find-Packs)
@@ -887,6 +964,24 @@ if ($Harness -like 'hermes*') {
   Say ''
   & $HermesExe @hargs @ClaudeArgs
   $after = Select-Menu 'Hermes closed. Keep Basalt running?' @(
+    'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
+  if ($after -eq 0) { Stop-Basalt }
+  exit 0
+}
+
+# --- OpenCode on Basalt ------------------------------------------------------------------------------------------------
+if ($Harness -like 'opencode*') {
+  New-Item -ItemType Directory -Force $WorkDir | Out-Null
+  Set-OpenCodeConfig $OpenCodeExe $Ctx ($Harness -eq 'opencode') ([IO.Path]::GetFileNameWithoutExtension($Pack))
+  $env:QWEN4_RUNNER_API_KEY = $Key   # read by OpenCode through {env:...}; only lives as long as this window
+  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start $OpenCodeExe $($ClaudeArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
+  Set-Location $WorkDir
+  Say ''; Say "Starting OpenCode in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+  if ($Harness -eq 'opencode-yolo') { Say 'Approval prompts are OFF: OpenCode runs commands and edits files without asking.' 'Yellow' }
+  else { Say 'OpenCode asks you before it runs a command or changes a file.' 'Green' }
+  Say ''
+  & $OpenCodeExe @ClaudeArgs
+  $after = Select-Menu 'OpenCode closed. Keep Basalt running?' @(
     'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
   if ($after -eq 0) { Stop-Basalt }
   exit 0
