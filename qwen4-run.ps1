@@ -8,11 +8,12 @@
 #   Unblock-File .\qwen4-run.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 # Setup then makes desktop shortcuts; use those afterwards: "Basalt" (asks which harness), "Claude Code + Basalt",
-# "Hermes + Basalt", "OpenCode + Basalt" and "Basalt Chat" (the web chat).
+# "Hermes + Basalt", "OpenCode + Basalt", "Basalt Chat" (the web chat) and "Basalt Settings".
 # The first run asks where to make the Qwen4-Runner folder that holds everything; models go in LM Studio's models folder. Claude Code works in Documents\Claude-work.
 #
 #   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
 #   qwen4-run.ps1 -Setup     run the setup again (new API key, network access, download another model)
+#   qwen4-run.ps1 -Settings  change the defaults: context, thinking, temperature, harness, port, and so on
 #   qwen4-run.ps1 -Update    install the newest Basalt release
 #   qwen4-run.ps1 -Stop      stop the Basalt server (frees the GPU)
 #   qwen4-run.ps1 -Status    show what is installed and running
@@ -28,7 +29,7 @@
 # Anything else is passed to claude (or hermes chat, or opencode), e.g.  qwen4-run.ps1 --continue
 # The options are read by hand, not with param(): PowerShell would take short flags meant for claude, hermes or opencode
 # as its own (-p as -PipelineVariable) or as the start of one of these names (-c as -Claude, -m as -Manual).
-$OwnSwitches = @('Setup', 'Web', 'Claude', 'Manual', 'SkipPermissions', 'Hermes', 'OpenCode', 'Update', 'Stop', 'Status')
+$OwnSwitches = @('Setup', 'Web', 'Claude', 'Manual', 'SkipPermissions', 'Hermes', 'OpenCode', 'Settings', 'Update', 'Stop', 'Status')
 foreach ($n in $OwnSwitches) { Set-Variable $n $false }
 $ClaudeArgs = @(foreach ($a in $args) {   # everything else goes to claude (or hermes chat, or opencode)
   $own = if ("$a" -match '^-([A-Za-z]+)$') { $OwnSwitches | Where-Object { $_ -eq $Matches[1] } }
@@ -42,16 +43,15 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 # --- Places ----------------------------------------------------------------------------------------------------------
 # Everything lives in one Qwen4-Runner folder; the first run asks where to make it (see Select-InstallFolder below).
 $AppName = 'Qwen4-Runner'
-$Pointer = Join-Path $HOME '.qwen4-runner'   # one line: where the Qwen4-Runner folder is
+$UserDir = if ($env:BASALT_TEST_HOME) { $env:BASALT_TEST_HOME } else { $HOME }   # tests keep the pointer and shortcuts elsewhere
+$Pointer = Join-Path $UserDir '.qwen4-runner'   # one line: where the Qwen4-Runner folder is
 $Root    = $null
 if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'settings.json'))) { $Root = $PSScriptRoot }   # the installed copy
 elseif (Test-Path $Pointer) {
   $p = [string](Get-Content $Pointer -TotalCount 1)
   if ($p.Trim() -and (Test-Path (Join-Path $p.Trim() 'settings.json'))) { $Root = $p.Trim() }
 }
-if (-not $Root -and (Test-Path (Join-Path $HOME 'Basalt\settings.json'))) { $Root = Join-Path $HOME 'Basalt' }   # installs made before the folder choice
-$WorkDir   = if ($env:BASALT_WORKDIR) { $env:BASALT_WORKDIR } else { Join-Path $HOME 'Documents\Claude-work' }
-$Port      = 8080
+if (-not $Root -and -not $env:BASALT_TEST_HOME -and (Test-Path (Join-Path $HOME 'Basalt\settings.json'))) { $Root = Join-Path $HOME 'Basalt' }   # installs made before the folder choice
 $Alias     = 'basalt'
 
 $G_SEL = [string][char]0x276F; $G_UP = [string][char]0x2191; $G_DN = [string][char]0x2193; $G_DOT = [string][char]0x00B7
@@ -232,9 +232,136 @@ $RunF      = Join-Path $Root 'running.json'
 $LogF      = Join-Path $Root 'server.log'
 $ErrF      = Join-Path $Root 'server.err.log'
 
+# --- Settings: the defaults you can change with -Settings (or "Settings" in the harness menu) -------------------------
+# Each is stored in settings.json only once you change it. $null as a default means "leave it to the model".
+$SettingGroups = [ordered]@{ ai = 'AI model'; harness = 'Harness'; runner = 'Runner' }
+$SettingDefs = @(
+  @{ Group = 'ai'; Key = 'defModel'; Label = 'Model'; Type = 'model'; Default = 'last' }
+  @{ Group = 'ai'; Key = 'askModel'; Label = 'Ask which model at start'; Type = 'yesno'; Default = $true; Help = 'Only asked when you have more than one.' }
+  @{ Group = 'ai'; Key = 'defContext'; Label = 'Context size'; Type = 'choice'; Default = 'last'
+     Values = @('last', 262144, 524288, 1048576); Names = @('same as last time', '256K', '512K', '1M') }
+  @{ Group = 'ai'; Key = 'askContext'; Label = 'Ask how much context at start'; Type = 'yesno'; Default = $true }
+  @{ Group = 'ai'; Key = 'thinking'; Label = 'Thinking effort'; Type = 'choice'; Default = $null
+     Values = @($null, 'none', 'low', 'medium', 'high', 'xhigh', 'max'); Names = @('model default', 'none (fastest)', 'low', 'medium', 'high', 'xhigh', 'max')
+     Help = 'For Claude Code, OpenCode and the web chat. Hermes has its own setting (agent.reasoning_effort in its config).' }
+  @{ Group = 'ai'; Key = 'temperature'; Label = 'Temperature'; Type = 'number'; Default = $null; Min = 0; Max = 2; Help = '0 = always the likeliest word, higher = more varied.' }
+  @{ Group = 'ai'; Key = 'topP'; Label = 'Top P'; Type = 'number'; Default = $null; Min = 0.01; Max = 1; Help = '1 = off.' }
+  @{ Group = 'ai'; Key = 'topK'; Label = 'Top K'; Type = 'number'; Default = $null; Min = 0; Max = 1000; Whole = $true; Help = '0 = off.' }
+  @{ Group = 'ai'; Key = 'minP'; Label = 'Min P'; Type = 'number'; Default = $null; Min = 0; Max = 1; Help = '0 = off.' }
+  @{ Group = 'ai'; Key = 'repeatPenalty'; Label = 'Repetition penalty'; Type = 'number'; Default = $null; Min = 0.5; Max = 2; Help = '1 = off.' }
+  @{ Group = 'ai'; Key = 'maxOutput'; Label = 'Longest reply (tokens)'; Type = 'number'; Default = $null; Min = 256; Max = 1048576; Whole = $true
+     Blank = 'no limit'; Help = 'For Claude Code and OpenCode. Hermes has its own setting.' }
+  @{ Group = 'ai'; Key = 'vision'; Label = 'Image input'; Type = 'yesno'; Default = $true }
+  @{ Group = 'ai'; Key = 'drafter'; Label = 'Drafter (speeds up replies)'; Type = 'choice'; Default = 'auto'
+     Values = @('auto', 'mtp', 'off'); Names = @('best one in the model file', 'built-in MTP', 'off (slowest)') }
+  @{ Group = 'ai'; Key = 'kv'; Label = 'Context memory format'; Type = 'choice'; Default = 'auto'
+     Values = @('auto', 'nvfp4', 'int8', 'fp16'); Names = @('best for the model', 'nvfp4 (smallest)', 'int8', 'fp16 (most exact, most memory)')
+     Help = 'If Basalt will not start after a change here, set it back to the first choice.' }
+
+  @{ Group = 'harness'; Key = 'defHarness'; Label = 'Harness'; Type = 'choice'; Default = 'last'
+     Values = @('last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'web')
+     Names = @('same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'OpenCode, asks you', 'OpenCode, never asks', 'web chat') }
+  @{ Group = 'harness'; Key = 'askHarness'; Label = 'Ask which harness at start'; Type = 'yesno'; Default = $true; Help = 'The "Basalt" shortcut only; the others always open their own harness.' }
+  @{ Group = 'harness'; Key = 'workDir'; Label = 'Work folder'; Type = 'folder'; Default = $null; Blank = 'Documents\Claude-work' }
+  @{ Group = 'harness'; Key = 'claudeArgs'; Label = 'Extra Claude Code options'; Type = 'text'; Default = $null; Blank = 'none'; Help = 'Added to every launch, for example: --verbose' }
+  @{ Group = 'harness'; Key = 'hermesArgs'; Label = 'Extra Hermes options'; Type = 'text'; Default = $null; Blank = 'none'; Help = 'Added to every "hermes chat".' }
+  @{ Group = 'harness'; Key = 'opencodeArgs'; Label = 'Extra OpenCode options'; Type = 'text'; Default = $null; Blank = 'none' }
+  @{ Group = 'harness'; Key = 'afterClose'; Label = 'When the harness closes'; Type = 'choice'; Default = 'ask'
+     Values = @('ask', 'stop', 'keep'); Names = @('ask me', 'stop Basalt (frees the GPU)', 'keep Basalt running') }
+
+  @{ Group = 'runner'; Key = 'port'; Label = 'Port'; Type = 'number'; Default = 8080; Min = 1024; Max = 65535; Whole = $true }
+  @{ Group = 'runner'; Key = 'network'; Label = 'Let other devices use it'; Type = 'yesno'; Default = $false; Help = 'They need the API key, and Windows Firewall must allow the port.' }
+  @{ Group = 'runner'; Key = 'idleMinutes'; Label = 'Unload when idle (minutes)'; Type = 'number'; Default = $null; Min = 1; Max = 1440; Whole = $true
+     Blank = 'never'; Help = 'Frees the GPU after this long without requests; the next one loads the model again.' }
+  @{ Group = 'runner'; Key = 'modelsDir'; Label = 'Models folder'; Type = 'folder'; Default = $null; Blank = "LM Studio's" }
+  @{ Group = 'runner'; Key = 'serverArgs'; Label = 'Extra Basalt options'; Type = 'text'; Default = $null; Blank = 'none'
+     Help = 'For "basalt serve", for example: --answer-room 2048. A wrong one stops Basalt from starting.' }
+)
+
+function Get-Setting([string]$key) {
+  $v = (Load-Settings).$key
+  if ($null -ne $v -and "$v" -ne '') { return $v }
+  return ($SettingDefs | Where-Object { $_.Key -eq $key }).Default
+}
+
+function Format-Setting($def) {
+  $v = Get-Setting $def.Key
+  switch ($def.Type) {
+    'yesno'  { return $(if ($v) { 'yes' } else { 'no' }) }
+    'choice' { for ($i = 0; $i -lt $def.Values.Count; $i++) { if ("$($def.Values[$i])" -eq "$v") { return $def.Names[$i] } } }
+    'model'  { return $(if ($v -eq 'last') { 'same as last time' } else { [IO.Path]::GetFileNameWithoutExtension($v) }) }
+  }
+  if ($null -eq $v) { return $(if ($def.Blank) { $def.Blank } else { 'model default' }) }
+  return [Convert]::ToString($v, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Edit-Setting($def) {
+  if ($def.Help) { Say ''; Say "  $($def.Help)" 'DarkGray' }
+  $now = Get-Setting $def.Key
+  if ($def.Type -in 'yesno', 'choice', 'model') {
+    if ($def.Type -eq 'yesno') { $values = @($true, $false); $names = @('Yes', 'No') }
+    elseif ($def.Type -eq 'choice') { $values = $def.Values; $names = $def.Names }
+    else { $found = @(Find-Packs); $values = @('last') + @($found | ForEach-Object { $_.FullName }); $names = @('same as last time') + @($found | ForEach-Object { $_.BaseName }) }
+    $at = 0; for ($i = 0; $i -lt $values.Count; $i++) { if ("$($values[$i])" -eq "$now") { $at = $i } }
+    $i = Select-Menu $def.Label $names $at
+    if ($i -ge 0) { Save-Setting $def.Key $values[$i] }
+    return
+  }
+  $blank = if ($def.Blank) { $def.Blank } elseif ($null -ne $def.Default) { $def.Default } else { 'model default' }
+  while ($true) {
+    $in = "$(Read-Line "$($def.Label), now $(Format-Setting $def). New value (Enter = no change, - = $blank)")".Trim()
+    if (-not $in) { return }
+    if ($in -eq '-') { Save-Setting $def.Key $null; return }
+    if ($def.Type -eq 'number') {
+      $n = 0.0
+      $ok = [double]::TryParse($in.Replace(',', '.'), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)
+      if (-not $ok -or $n -lt $def.Min -or $n -gt $def.Max -or ($def.Whole -and $n -ne [Math]::Floor($n))) {
+        Say "  Type a $(if ($def.Whole) { 'whole ' })number from $($def.Min) to $($def.Max)." 'Yellow'; continue
+      }
+      Save-Setting $def.Key $(if ($def.Whole) { [int]$n } else { $n }); return
+    }
+    if ($def.Type -eq 'folder') {
+      $in = [Environment]::ExpandEnvironmentVariables($in.Trim('"'))
+      if (-not [IO.Path]::IsPathRooted($in) -or -not (Test-Path ([IO.Path]::GetPathRoot($in)))) { Say '  Type a full folder path, for example D:\Work.' 'Yellow'; continue }
+    }
+    Save-Setting $def.Key $in; return
+  }
+}
+
+function Edit-Settings {
+  $at = 0
+  while ($true) {
+    $keys = @($SettingGroups.Keys)
+    $i = Select-Menu 'Settings: what do you want to change?' (@($SettingGroups.Values) + @('Put everything back to the defaults', 'Done')) $at
+    if ($i -lt 0 -or $i -eq $keys.Count + 1) { return }
+    if ($i -eq $keys.Count) {
+      if ((Select-Menu 'Put all settings back to the defaults? (your API key and models stay)' @('No', 'Yes, reset them')) -eq 1) {
+        foreach ($d in $SettingDefs) { if ($null -ne (Load-Settings).($d.Key)) { Save-Setting $d.Key $(if ($d.Key -eq 'network') { $false } else { $null }) } }
+        Say '  Done: everything is back to the defaults.' 'Green'
+      }
+      continue
+    }
+    $at = $i; $row = 0
+    $defs = @($SettingDefs | Where-Object { $_.Group -eq $keys[$i] })
+    while ($true) {
+      $r = Select-Menu "$($SettingGroups[$keys[$i]]) settings (Enter to change one)" (@($defs | ForEach-Object { '{0,-31} {1}' -f $_.Label, (Format-Setting $_) }) + 'Back') $row
+      if ($r -lt 0 -or $r -eq $defs.Count) { break }
+      $row = $r; Edit-Setting $defs[$r]
+    }
+  }
+}
+
+function Split-Options([string]$s) {   # "--a "b c"" -> --a, b c
+  return @([regex]::Matches($s, '"([^"]*)"|(\S+)') | ForEach-Object { if ($_.Groups[2].Success) { $_.Groups[2].Value } else { $_.Groups[1].Value } })
+}
+
+$WorkDir = if ($env:BASALT_WORKDIR) { $env:BASALT_WORKDIR } elseif (Get-Setting 'workDir') { Get-Setting 'workDir' } else { Join-Path $HOME 'Documents\Claude-work' }
+$Port    = [int](Get-Setting 'port')
+
 function Get-LMStudioFolder {
   if ($env:BASALT_MODELS_DIR) { return $env:BASALT_MODELS_DIR }
-  $f =Join-Path $HOME '.lmstudio\settings.json'
+  if (Get-Setting 'modelsDir') { return (Get-Setting 'modelsDir') }
+  $f = Join-Path $HOME '.lmstudio\settings.json'
   if (Test-Path $f) { try { $d = (Get-Content $f -Raw | ConvertFrom-Json).downloadsFolder; if ($d -and (Test-Path $d)) { return $d } } catch {} }
   return Join-Path $HOME '.lmstudio\models'
 }
@@ -339,9 +466,11 @@ function Set-HermesModel([string]$hermes, [int]$ctx) {
   $url = "http://127.0.0.1:$Port/v1"
   $get = { param($k) $ErrorActionPreference = 'Continue'; & $hermes config get $k 2>$null | Select-Object -Last 1 }   # an unset key is an error
   $prov = "$(& $get 'model.provider')".Trim(); $base = "$(& $get 'model.base_url')".Trim().TrimEnd('/')
-  $mine = $prov -match 'custom' -and $base -match [regex]::Escape($url)
+  $same = $base -eq $url
+  # ours too when only the port is different (changed in Settings), or when Muse-Glimmer-Runner pointed it at itself
+  $mine = $prov -match 'custom' -and ($same -or ($base -match '^http://127\.0\.0\.1:\d+/v1$' -and "$(& $get 'model.key_env')".Trim() -in 'QWEN4_RUNNER_API_KEY', 'MUSE_GLIMMER_RUNNER_API_KEY'))
   if (-not $mine -and $prov -and $prov -notmatch 'not set|^auto$') { return $false }
-  if ($mine -and [int](Load-Settings).hermesContext -eq $ctx) { return $true }
+  if ($mine -and $same -and [int](Load-Settings).hermesContext -eq $ctx) { return $true }
   Say 'Pointing Hermes Agent at Basalt...' 'Cyan'
   # key_env: Hermes reads the key from this variable, which is set only while it runs, so the key is not copied anywhere
   foreach ($kv in @(@('model.provider', 'custom'), @('model.base_url', $url), @('model.default', $Alias),
@@ -408,12 +537,13 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
   $ver = "$(& { $ErrorActionPreference = 'Continue'; & $opencode --version 2>$null } | Select-Object -First 1)".Trim()   # "opencode v2.5.1"
   $script:OpenCodeV1 = $ver -match '(^|\s)v?1\.\d'
   $f = Join-Path $WorkDir '.opencode\opencode.jsonc'
-  if ((Test-Path $f) -and -not ([string](Get-Content $f -TotalCount 1)).StartsWith($OpenCodeMark)) {
+  # (a config from Muse-Glimmer-Runner, which can share this folder, is replaced too: that runner writes its own again)
+  if ((Test-Path $f) -and [string](Get-Content $f -TotalCount 1) -notmatch '^// Written by (qwen4|muse-glimmer)-run\.ps1') {
     Say "Leaving your own $f as it is (it decides OpenCode's model and permissions in $WorkDir)." 'Yellow'
     return
   }
   $url = "http://127.0.0.1:$Port/v1"
-  $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = 65536 } }
+  $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = $(if (Get-Setting 'maxOutput') { [int](Get-Setting 'maxOutput') } else { 65536 }) } }
   if ($script:OpenCodeV1) {
     $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
       provider = [ordered]@{ basalt = [ordered]@{ npm = '@ai-sdk/openai-compatible'; name = 'Basalt (local)'
@@ -434,6 +564,15 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
 }
 
 function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
+
+function Complete-Harness([string]$name) {   # the harness closed: stop Basalt, keep it, or ask (Settings > Harness)
+  $do = Get-Setting 'afterClose'
+  if ($do -eq 'ask') {
+    $i = Select-Menu "$name closed. Keep Basalt running?" @('Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
+    $do = if ($i -eq 0) { 'stop' } else { 'keep' }
+  }
+  if ($do -eq 'stop') { Stop-Basalt } else { Say 'Basalt is still running. Stop it with:  qwen4-run.ps1 -Stop' 'DarkGray' }
+}
 
 function Test-Server {   # returns the /health object, or $null if nothing answers
   try { return Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { return $null }
@@ -547,10 +686,10 @@ function Set-Network {
   if ($i -lt 0) { return }
   Save-Setting network ([bool]($i -eq 1))
   if ($i -eq 1) {
-    $rule = Get-NetFirewallRule -DisplayName 'Basalt (port 8080)' -ErrorAction SilentlyContinue
+    $rule = Get-NetFirewallRule -DisplayName "Basalt (port $Port)" -ErrorAction SilentlyContinue
     if (-not $rule) {
-      Say '  Windows Firewall must allow port 8080. Run this once in an admin PowerShell:' 'Yellow'
-      Say "    New-NetFirewallRule -DisplayName 'Basalt (port 8080)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any"
+      Say "  Windows Firewall must allow port $Port. Run this once in an admin PowerShell:" 'Yellow'
+      Say "    New-NetFirewallRule -DisplayName 'Basalt (port $Port)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any"
     }
   }
 }
@@ -640,9 +779,10 @@ $Shortcuts = @(
   @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24' },
   @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27' },
   @{ Name = 'OpenCode + Basalt';    Extra = ' -OpenCode'; Icon = 'shell32.dll,165' },
-  @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' }
+  @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' },
+  @{ Name = 'Basalt Settings';      Extra = ' -Settings'; Icon = 'shell32.dll,21' }
 )
-function Get-ShortcutPath([string]$name) { Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk" }
+function Get-ShortcutPath([string]$name) { Join-Path $(if ($env:BASALT_TEST_HOME) { $env:BASALT_TEST_HOME } else { [Environment]::GetFolderPath('Desktop') }) "$name.lnk" }
 
 function Install-Shortcut([switch]$Quiet) {
   # keep a copy of this script next to Basalt, so the shortcut does not depend on where it was downloaded
@@ -806,6 +946,7 @@ function Write-Guard {
 
 # --- Commands that don't launch --------------------------------------------------------------------------------------
 if ($Stop) { Stop-Basalt; exit 0 }
+if ($Settings) { Edit-Settings; Say ''; Say 'Saved. The next launch uses these settings.' 'Green'; exit 0 }
 if ($Status) {
   $s = Load-Settings
   Say "Basalt:     $(if ($s.app) { "$($s.version) in $($s.app)" } else { 'not installed' })"
@@ -826,7 +967,7 @@ if ($Setup -or $problems) {
   if ($problems -and -not $Setup) { Say "Setup needed: $($problems -join ', ')" 'DarkGray' }
   Invoke-Setup -Full:$Setup
 } else {
-  Say "Basalt $((Load-Settings).version) is set up. (Run with -Setup to change the key, network or models.)" 'DarkGray'
+  Say "Basalt $((Load-Settings).version) is set up. (-Settings changes the defaults; -Setup changes the key or models.)" 'DarkGray'
   # installs made before a shortcut was added get it now
   $missing = @($Shortcuts | Where-Object { -not (Test-Path (Get-ShortcutPath $_.Name)) } | ForEach-Object { $_.Name })
   if ($missing -and -not $env:BASALT_DRY_RUN) { Install-Shortcut -Quiet; Say "Added desktop shortcuts: $($missing -join ', ')" 'Green' }
@@ -837,6 +978,9 @@ if ($Hermes) { $Harness = if ($SkipPermissions) { 'hermes-yolo' } else { 'hermes
 elseif ($OpenCode) { $Harness = if ($SkipPermissions) { 'opencode-yolo' } else { 'opencode' } }
 elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
   $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'web')
+  $def = [string](Get-Setting 'defHarness'); if ($def -eq 'last') { $def = [string](Load-Settings).lastHarness }
+  if (-not (Get-Setting 'askHarness') -and $def -in $harnesses) { $h = [Array]::IndexOf($harnesses, $def) }
+  else { while ($true) {
   $h = Select-Menu 'Which harness?' @(
     'Claude Code, Qwen checks each command (no prompts for safe work; harmful commands are blocked)',
     'Claude Code, --dangerously-skip-permissions (never asks; Qwen check still blocks harmful commands)',
@@ -845,11 +989,19 @@ elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } else
     'Hermes Agent, --yolo (never asks before commands; Hermes still refuses its hard-blocked list)',
     'OpenCode: asks you before commands and file changes (installs the first time)',
     'OpenCode, never asks (OpenCode''s own default: runs commands and edits files freely)',
-    "Basalt web chat (Basalt's own chat page, in your browser)") ([Math]::Max(0, [Array]::IndexOf($harnesses, [string](Load-Settings).lastHarness)))
+    "Basalt web chat (Basalt's own chat page, in your browser)",
+    'Settings (defaults for the AI, the harness and the runner)') ([Math]::Max(0, [Array]::IndexOf($harnesses, $def)))
+  if ($h -ne $harnesses.Count) { break }
+  Edit-Settings
+  } }
   if ($h -lt 0) { Say 'Cancelled.'; exit 0 }
   $Harness = $harnesses[$h]
 }
 Save-Setting lastHarness $Harness
+if (-not $env:BASALT_WORKDIR) { $WorkDir = if (Get-Setting 'workDir') { Get-Setting 'workDir' } else { Join-Path $HOME 'Documents\Claude-work' } }
+$newPort = [int](Get-Setting 'port')
+if ($newPort -ne $Port -and (Test-Path $RunF)) { Stop-Basalt }   # the running one listens on the old port
+$Port = $newPort
 if ($Harness -like 'hermes*') { $HermesExe = Install-Hermes }
 if ($Harness -like 'opencode*') { $OpenCodeExe = Install-OpenCode }
 
@@ -865,19 +1017,21 @@ for ($i = 0; $i -lt $packs.Count; $i++) {
   $p = $packs[$i]
   $rel = $p.FullName.Substring((Get-LMStudioFolder).Length).TrimStart('\')
   $label = "{0}  ({1:N1} GB, {2})" -f $p.BaseName, ($p.Length / 1GB), (Split-Path $rel)
-  if ($s.lastModel -eq $p.FullName) { $def = $i; $label += "  $G_DOT last used" }
+  if ($s.lastModel -eq $p.FullName) { $label += "  $G_DOT last used" }
+  if ($(if ((Get-Setting 'defModel') -eq 'last') { $s.lastModel } else { Get-Setting 'defModel' }) -eq $p.FullName) { $def = $i }
   $labels += $label
 }
-$pick = if ($packs.Count -eq 1) { 0 } else { Select-Menu 'Which model?' $labels $def }   # only one: nothing to ask
+$pick = if ($packs.Count -eq 1) { 0 } elseif (-not (Get-Setting 'askModel')) { $def } else { Select-Menu 'Which model?' $labels $def }   # only one: nothing to ask
 if ($pick -lt 0) { Say 'Cancelled.'; exit 0 }
 $Pack = $packs[$pick].FullName
 Save-Setting lastModel $Pack
 
 $ctxChoices = @(Get-ContextChoices ([IO.Path]::GetFileName($Pack)))
 if ($ctxChoices.Count -gt 1) {
-  $ctxDef = [Math]::Max(0, [Array]::IndexOf($ctxChoices, [int]$(if ($s.lastContext) { $s.lastContext } else { 262144 })))
+  $want = Get-Setting 'defContext'; if ($want -eq 'last') { $want = if ($s.lastContext) { $s.lastContext } else { 262144 } }
+  $ctxDef = [Math]::Max(0, [Array]::IndexOf($ctxChoices, [int]$want))
   $ctxLabels = @{ 262144 = '256K - recommended'; 524288 = '512K - long sessions, more RAM'; 1048576 = '1M   - the most, slowest to load' }
-  $c = Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) $ctxDef
+  $c = if (Get-Setting 'askContext') { Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) $ctxDef } else { $ctxDef }
   if ($c -lt 0) { Say 'Cancelled.'; exit 0 }
   $Ctx = $ctxChoices[$c]
 } else { $Ctx = $ctxChoices[0] }
@@ -889,28 +1043,47 @@ $Key = Get-ApiKey
 $wantHost = if ($s.network) { '0.0.0.0' } else { '127.0.0.1' }
 $running = if (Test-Path $RunF) { Get-Content $RunF -Raw | ConvertFrom-Json } else { $null }
 $health = Test-Server
-$Vision = [IO.Path]::GetFileName($Pack) -match 'Qwen4|Qwen3\.6|Qwen3\.8|Flash-Next|Gemma-4-(26B|31B)'   # packs with an image reader inside
-$reuse = $health -and $running -and $running.model -eq $Pack -and $running.context -eq $Ctx -and $running.host -eq $wantHost -and [bool]$running.vision -eq $Vision -and
-         (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
+$Vision = (Get-Setting 'vision') -and [IO.Path]::GetFileName($Pack) -match 'Qwen4|Qwen3\.6|Qwen3\.8|Flash-Next|Gemma-4-(26B|31B)'   # packs with an image reader inside
+$entry = [ordered]@{ model = $Pack; alias = $Alias; gpu = 0; 'max-context' = $Ctx }
+(Get-PackFlags ([IO.Path]::GetFileName($Pack)) $Pack).GetEnumerator() | ForEach-Object { $entry[$_.Key] = $_.Value }
+if ((Get-Setting 'kv') -ne 'auto') { $entry['kv'] = Get-Setting 'kv' }
+switch (Get-Setting 'drafter') {
+  'mtp' { $entry['drafter'] = 'mtp'; $entry['spec'] = 4 }
+  'off' { $entry.Remove('drafter'); $entry['spec'] = 0 }
+}
+if ($Vision) { $entry['vision'] = 'dynamic' }   # image input; borrows GPU memory only while it reads an image
+$server = [ordered]@{ port = $Port; host = $wantHost }
+if ($s.network) { $server['allowed-host'] = @('*') }   # other devices reach it by IP address, not by name
+foreach ($m in @(@('thinking', 'reasoning-effort'), @('temperature', 'temperature'), @('topP', 'top-p'), @('topK', 'top-k'), @('minP', 'min-p'), @('repeatPenalty', 'repetition-penalty'))) {
+  $v = Get-Setting $m[0]; if ($null -ne $v) { $entry[$m[1]] = $v }   # used by requests that don't set their own
+}
+if (Get-Setting 'idleMinutes') { $entry['idle-unload'] = 60 * [int](Get-Setting 'idleMinutes') }
+$cfgText = [ordered]@{ version = 2; models = @($entry); server = $server } | ConvertTo-Json -Depth 6
+$sameCfg = (Test-Path $ConfigF) -and [IO.File]::ReadAllText($ConfigF) -eq $cfgText   # it was started with this exact config
+$extra = [string](Get-Setting 'serverArgs')
+$reuse = $health -and $running -and $sameCfg -and [string]$running.extra -eq $extra -and (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
 
 if ($reuse) {
   Say ''; Say "Basalt is already serving $([IO.Path]::GetFileName($Pack)); using it." 'Green'
 } else {
-  if ($health -or $running) { Say ''; Say 'Restarting Basalt with the new choice...'; Stop-Basalt; Start-Sleep 2 }
-  $entry = [ordered]@{ model = $Pack; alias = $Alias; gpu = 0; 'max-context' = $Ctx }
-  (Get-PackFlags ([IO.Path]::GetFileName($Pack)) $Pack).GetEnumerator() | ForEach-Object { $entry[$_.Key] = $_.Value }
-  if ($Vision) { $entry['vision'] = 'dynamic' }   # image input; borrows GPU memory only while it reads an image
-  $server = [ordered]@{ port = $Port; host = $wantHost }
-  if ($s.network) { $server['allowed-host'] = @('*') }   # other devices reach it by IP address, not by name
-  $cfg = [ordered]@{ version = 2; models = @($entry); server = $server }
-  [IO.File]::WriteAllText($ConfigF, ($cfg | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))   # Basalt refuses a BOM
+  if ($health -or $running) { Say ''; Say 'Restarting Basalt with the new settings...'; Stop-Basalt; Start-Sleep 2 }
+  if ($env:BASALT_TEST_CONFIG_ONLY) { [IO.File]::WriteAllText($ConfigF, $cfgText); Say 'TEST: wrote the config, not starting Basalt'; exit 0 }
+  [IO.File]::WriteAllText($ConfigF, $cfgText, (New-Object Text.UTF8Encoding $false))   # Basalt refuses a BOM
+
+  # Muse-Glimmer-Runner's server: an 8 GB card can't hold both models
+  $other = @(Get-Process llama-server -ErrorAction SilentlyContinue)
+  if ($other) {
+    $i = Select-Menu 'llama-server is running (Muse Glimmer, or another llama.cpp model). Both rarely fit on one GPU. Stop it?' @('Yes, stop it', 'No, leave it running')
+    if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
+    if ($i -eq 0) { $other | Stop-Process -Force; Start-Sleep 2 }
+  }
 
   $env:PATH = (Find-CudaBin) + ';' + $env:PATH
   $exe = Join-Path $s.app 'bin\basalt.exe'
   Say ''; Say "Loading $([IO.Path]::GetFileName($Pack)) with $($Ctx / 1024)K context (the first load can take a few minutes)..." 'Cyan'
-  $proc = Start-Process -FilePath $exe -ArgumentList @('serve', '--config', "`"$ConfigF`"", '--api-key-file', "`"$KeyFile`"") `
+  $proc = Start-Process -FilePath $exe -ArgumentList "serve --config `"$ConfigF`" --api-key-file `"$KeyFile`" $extra".Trim() `
             -WorkingDirectory $s.app -WindowStyle Hidden -RedirectStandardOutput $LogF -RedirectStandardError $ErrF -PassThru
-  @{ pid = $proc.Id; model = $Pack; context = $Ctx; host = $wantHost; vision = $Vision } | ConvertTo-Json | Set-Content -Encoding utf8 $RunF
+  @{ pid = $proc.Id; model = $Pack; context = $Ctx; host = $wantHost; vision = $Vision; extra = $extra } | ConvertTo-Json | Set-Content -Encoding utf8 $RunF
 
   $t0 = Get-Date
   while ($true) {
@@ -961,6 +1134,7 @@ if ($Harness -like 'hermes*') {
     $hargs += @('--provider', 'custom', '--base-url', "http://127.0.0.1:$Port/v1", '--api-key', $Key, '-m', $Alias)
   }
   if ($Harness -eq 'hermes-yolo') { $hargs += '--yolo' }
+  $hargs += Split-Options (Get-Setting 'hermesArgs')
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start hermes $((@($hargs) -replace [regex]::Escape($Key), '<key>') -join ' ') on $Pack (ctx $Ctx)"; exit 0 }
   New-Item -ItemType Directory -Force $WorkDir | Out-Null
   Set-Location $WorkDir
@@ -969,9 +1143,7 @@ if ($Harness -like 'hermes*') {
   else { Say 'Hermes asks Qwen how risky each command is: low-risk ones run, dangerous ones are refused, unclear ones ask you.' 'Green' }
   Say ''
   & $HermesExe @hargs @ClaudeArgs
-  $after = Select-Menu 'Hermes closed. Keep Basalt running?' @(
-    'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
-  if ($after -eq 0) { Stop-Basalt }
+  Complete-Harness 'Hermes'
   exit 0
 }
 
@@ -987,6 +1159,7 @@ if ($Harness -like 'opencode*') {
     $flags += '--standalone'
     if ($Harness -eq 'opencode-yolo' -and ($ClaudeArgs.Count -eq 0 -or "$($ClaudeArgs[0])" -match '^(-|run$)')) { $flags += '--auto' }
   }
+  $flags += Split-Options (Get-Setting 'opencodeArgs')
   $ocArgs = if ($ClaudeArgs.Count -and "$($ClaudeArgs[0])" -notmatch '^-') { @($ClaudeArgs[0]) + $flags + @($ClaudeArgs | Select-Object -Skip 1) } else { $flags + $ClaudeArgs }
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start opencode $($ocArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
   Set-Location $WorkDir
@@ -995,9 +1168,7 @@ if ($Harness -like 'opencode*') {
   else { Say 'OpenCode asks you before it runs a command or changes a file.' 'Green' }
   Say ''
   & $OpenCodeExe @ocArgs
-  $after = Select-Menu 'OpenCode closed. Keep Basalt running?' @(
-    'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
-  if ($after -eq 0) { Stop-Basalt }
+  Complete-Harness 'OpenCode'
   exit 0
 }
 
@@ -1012,11 +1183,17 @@ foreach ($v in 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEF
   Set-Item "Env:$v" $Alias
 }
 $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string][int]($Ctx * 0.92)
-$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$Ctx   # no output cap of its own: a reply can use whatever context is left
+# no output cap of its own unless you set one: a reply can use whatever context is left
+$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$(if (Get-Setting 'maxOutput') { [int](Get-Setting 'maxOutput') } else { $Ctx })
+$env:BASALT_PORT = [string]$Port   # for the Qwen check
+$ClaudeArgs = @(Split-Options (Get-Setting 'claudeArgs')) + $ClaudeArgs
+# Claude Code asks for a thinking level itself (high), so the setting has to go through it
+$think = Get-Setting 'thinking'
+if ($think -in 'none', 'off') { $env:MAX_THINKING_TOKENS = '0'; $env:CLAUDE_CODE_EFFORT_LEVEL = 'unset' } elseif ($think) { $env:CLAUDE_CODE_EFFORT_LEVEL = $think }
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 $env:API_TIMEOUT_MS = '900000'
 
-if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start claude in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
+if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start claude $($ClaudeArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
 
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 Set-Location $WorkDir
@@ -1037,6 +1214,4 @@ if ($Harness -eq 'guard') {
   & claude @ClaudeArgs
 }
 
-$after = Select-Menu 'Claude Code closed. Keep Basalt running?' @(
-  'Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
-if ($after -eq 0) { Stop-Basalt }
+Complete-Harness 'Claude Code'

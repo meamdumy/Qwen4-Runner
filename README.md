@@ -6,6 +6,7 @@ RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-co
 own web chat.
 
 The first run sets everything up, asking before each install. Later runs skip setup and go straight to the menu.
+For Muse Glimmer 1.5, see [MuseGlimmer-Runner](https://github.com/meamdumy/MuseGlimmer-Runner).
 
 ## You need
 
@@ -36,7 +37,7 @@ Open PowerShell in the folder where you want to keep the script, then run:
 irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 ```
 
-Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates five desktop
+Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates six desktop
 shortcuts:
 
 - **Basalt** asks which way to run the model.
@@ -44,6 +45,7 @@ shortcuts:
 - **Hermes + Basalt** starts Basalt and opens Hermes Agent. It installs Hermes the first time.
 - **OpenCode + Basalt** starts Basalt and opens OpenCode. It installs OpenCode the first time.
 - **Basalt Chat** opens the web chat directly.
+- **Basalt Settings** changes the defaults.
 
 If you installed before a shortcut existed, the next launch adds the missing ones.
 
@@ -77,10 +79,24 @@ The **Basalt** shortcut asks which of these you want:
 You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
 (`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts) or `-Web`. Other options:
 
+- `-Settings` changes the defaults.
 - `-Status` shows what is installed and running.
 - `-Stop` stops the server and frees the GPU.
 - `-Setup` runs setup again.
 - `-Update` installs the newest Basalt.
+
+## Settings
+
+Open **Basalt Settings**, run `-Settings`, or pick **Settings** in the harness menu. Changes apply at the next launch, and
+Basalt restarts by itself when it has to.
+
+| Group | What you can change |
+|---|---|
+| AI model | model, context size, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
+| Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
+| Runner | port, network access, unload when idle, models folder, extra Basalt options |
+
+One entry puts everything back to the defaults. The API key and downloads are under `-Setup`.
 
 ## Please read
 
