@@ -26,10 +26,11 @@
 #   qwen4-run.ps1 -OpenCode  skip the harness question and open OpenCode on Qwen (asks before commands and file changes);
 #                            installs it the first time
 #   qwen4-run.ps1 -OpenCode -SkipPermissions   OpenCode that never asks (its own default)
+#   qwen4-run.ps1 -OpenCodeWeb   OpenCode as a web page, on this PC and on your other devices through Tailscale
 # Anything else is passed to claude (or hermes chat, or opencode), e.g.  qwen4-run.ps1 --continue
 # The options are read by hand, not with param(): PowerShell would take short flags meant for claude, hermes or opencode
 # as its own (-p as -PipelineVariable) or as the start of one of these names (-c as -Claude, -m as -Manual).
-$OwnSwitches = @('Setup', 'Web', 'Claude', 'Manual', 'SkipPermissions', 'Hermes', 'OpenCode', 'Settings', 'Update', 'Stop', 'Status')
+$OwnSwitches = @('Setup', 'Web', 'Claude', 'Manual', 'SkipPermissions', 'Hermes', 'OpenCode', 'OpenCodeWeb', 'Settings', 'Update', 'Stop', 'Status')
 foreach ($n in $OwnSwitches) { Set-Variable $n $false }
 $ClaudeArgs = @(foreach ($a in $args) {   # everything else goes to claude (or hermes chat, or opencode)
   $own = if ("$a" -match '^-([A-Za-z]+)$') { $OwnSwitches | Where-Object { $_ -eq $Matches[1] } }
@@ -234,7 +235,7 @@ $ErrF      = Join-Path $Root 'server.err.log'
 
 # --- Settings: the defaults you can change with -Settings (or "Settings" in the harness menu) -------------------------
 # Each is stored in settings.json only once you change it. $null as a default means "leave it to the model".
-$SettingGroups = [ordered]@{ ai = 'AI model'; harness = 'Harness'; runner = 'Runner' }
+$SettingGroups = [ordered]@{ ai = 'AI model'; harness = 'Harness'; web = 'OpenCode web page'; runner = 'Runner' }
 $SettingDefs = @(
   @{ Group = 'ai'; Key = 'defModel'; Label = 'Model'; Type = 'model'; Default = 'last' }
   @{ Group = 'ai'; Key = 'askModel'; Label = 'Ask which model at start'; Type = 'yesno'; Default = $true; Help = 'Only asked when you have more than one.' }
@@ -259,8 +260,8 @@ $SettingDefs = @(
      Help = 'If Basalt will not start after a change here, set it back to the first choice.' }
 
   @{ Group = 'harness'; Key = 'defHarness'; Label = 'Harness'; Type = 'choice'; Default = 'last'
-     Values = @('last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'web')
-     Names = @('same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'OpenCode, asks you', 'OpenCode, never asks', 'web chat') }
+     Values = @('last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'web')
+     Names = @('same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'OpenCode, asks you', 'OpenCode, never asks', 'OpenCode web page', 'web chat') }
   @{ Group = 'harness'; Key = 'askHarness'; Label = 'Ask which harness at start'; Type = 'yesno'; Default = $true; Help = 'The "Basalt" shortcut only; the others always open their own harness.' }
   @{ Group = 'harness'; Key = 'workDir'; Label = 'Work folder'; Type = 'folder'; Default = $null; Blank = 'Documents\Claude-work' }
   @{ Group = 'harness'; Key = 'claudeArgs'; Label = 'Extra Claude Code options'; Type = 'text'; Default = $null; Blank = 'none'; Help = 'Added to every launch, for example: --verbose' }
@@ -268,6 +269,13 @@ $SettingDefs = @(
   @{ Group = 'harness'; Key = 'opencodeArgs'; Label = 'Extra OpenCode options'; Type = 'text'; Default = $null; Blank = 'none' }
   @{ Group = 'harness'; Key = 'afterClose'; Label = 'When the harness closes'; Type = 'choice'; Default = 'ask'
      Values = @('ask', 'stop', 'keep'); Names = @('ask me', 'stop Basalt (frees the GPU)', 'keep Basalt running') }
+
+  @{ Group = 'web'; Key = 'webPassword'; Label = 'Password'; Type = 'text'; Default = $null; Blank = 'made at the first start'
+     Help = 'The user name is always "opencode". Whoever has this password and can reach the page can run commands on this PC.' }
+  @{ Group = 'web'; Key = 'webAsk'; Label = 'Ask before commands and changes'; Type = 'yesno'; Default = $true; Help = 'The questions appear on the page.' }
+  @{ Group = 'web'; Key = 'webLocalOnly'; Label = 'Only the model on this PC'; Type = 'yesno'; Default = $true; Help = 'No = the page also offers OpenCode''s own cloud models. What you write to those leaves this PC.' }
+  @{ Group = 'web'; Key = 'webTailscale'; Label = 'Open it to my Tailscale devices'; Type = 'yesno'; Default = $true; Help = 'Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.' }
+  @{ Group = 'web'; Key = 'webPort'; Label = 'Port of the page'; Type = 'number'; Default = 4096; Min = 1024; Max = 65535; Whole = $true; Help = 'opencode-remote.sh looks for 4096.' }
 
   @{ Group = 'runner'; Key = 'port'; Label = 'Port'; Type = 'number'; Default = 8080; Min = 1024; Max = 65535; Whole = $true }
   @{ Group = 'runner'; Key = 'network'; Label = 'Let other devices use it'; Type = 'yesno'; Default = $false; Help = 'They need the API key, and Windows Firewall must allow the port.' }
@@ -533,12 +541,12 @@ function Install-OpenCode {
 # top of your own global config there and nowhere else. The key comes from a variable set only while OpenCode runs.
 # OpenCode 2 and OpenCode 1 use different config keys; the installed version decides which are written.
 $OpenCodeMark = '// Written by qwen4-run.ps1 for OpenCode on Basalt'
-function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$name) {
+function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$name, [bool]$localOnly = $false) {
   $ver = "$(& { $ErrorActionPreference = 'Continue'; & $opencode --version 2>$null } | Select-Object -First 1)".Trim()   # "opencode v2.5.1"
   $script:OpenCodeV1 = $ver -match '(^|\s)v?1\.\d'
   $f = Join-Path $WorkDir '.opencode\opencode.jsonc'
   # (a config from Muse-Glimmer-Runner, which can share this folder, is replaced too: that runner writes its own again)
-  if ((Test-Path $f) -and [string](Get-Content $f -TotalCount 1) -notmatch '^// Written by (qwen4|muse-glimmer)-run\.ps1') {
+  if ((Test-Path $f) -and [string](Get-Content $f -TotalCount 1) -notmatch '^// Written by (qwen4|muse-glimmer|muse-glimmer-basalt)-run\.ps1') {
     Say "Leaving your own $f as it is (it decides OpenCode's model and permissions in $WorkDir)." 'Yellow'
     return
   }
@@ -557,10 +565,63 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
         package = '@opencode/ai/providers/openai-compatible'
         settings = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
       permissions = $rules }
+    # ordered, the last match counts: no provider but this PC's own model
+    if ($localOnly) { $cfg.policies = @([ordered]@{ action = 'provider.use'; resource = '*'; effect = 'deny' }, [ordered]@{ action = 'provider.use'; resource = 'basalt'; effect = 'allow' }) }
   }
   New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
   $text = "$OpenCodeMark ($(if ($ver) { $ver } else { 'OpenCode version unknown' })); rewritten at each launch. Delete it to stop.`r`n" + ($cfg | ConvertTo-Json -Depth 8)
   [IO.File]::WriteAllText($f, $text, (New-Object Text.UTF8Encoding $false))
+}
+
+# --- The OpenCode web page ----------------------------------------------------------------------------------------------
+# OpenCode's own server and page, on this PC only. Tailscale passes the page on to your other devices, encrypted, and only
+# while this window is open; nothing is opened in Windows Firewall or to the internet.
+function Find-Tailscale {
+  $c = Get-Command tailscale -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($c) { return $c.Source }
+  $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+  if (Test-Path $p) { return $p }
+  return $null
+}
+
+function Get-WebPassword {
+  $p = [string](Get-Setting 'webPassword')
+  if ($p) { return $p }
+  $b = New-Object byte[] 9; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+  $p = [Convert]::ToBase64String($b).Replace('+', 'x').Replace('/', 'y')
+  Save-Setting webPassword $p
+  return $p
+}
+
+function Get-HttpCode([string]$url) {   # 401 = the page, asking for its password; 0 = nothing there
+  try { return [int](Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 4).StatusCode }
+  catch { if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode } return 0 }
+}
+
+function Start-TailscaleShare([int]$p) {   # @{ Proc; Name; Ip }, or $null when the page stays on this PC
+  $ts = Find-Tailscale
+  if (-not $ts) { Say '  Tailscale is not installed, so the page opens on this PC only. Get it from tailscale.com/download, on both devices.' 'Yellow'; return $null }
+  $ErrorActionPreference = 'Continue'
+  $st = try { (& $ts status --json 2>$null) -join "`n" | ConvertFrom-Json } catch { $null }
+  if ("$($st.BackendState)" -ne 'Running') {
+    if ((Select-Menu 'Tailscale is not connected. Connect it now, so your other devices can open the page?' @('Yes', 'No, this PC only')) -ne 0) { return $null }
+    & $ts up | Out-Host
+    $st = try { (& $ts status --json 2>$null) -join "`n" | ConvertFrom-Json } catch { $null }
+    if ("$($st.BackendState)" -ne 'Running') { Say '  Tailscale did not connect, so the page opens on this PC only.' 'Yellow'; return $null }
+  }
+  $ip = [string](@($st.Self.TailscaleIPs) | Where-Object { $_ -match '^100\.' } | Select-Object -First 1)
+  $log = Join-Path $Root 'tailscale-serve.log'
+  # in the foreground: Tailscale drops the forwarding by itself when this process ends
+  $proc = Start-Process -FilePath $ts -ArgumentList "serve --tcp=$p tcp://127.0.0.1:$p" -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+  foreach ($i in 1..15) {
+    Start-Sleep -Milliseconds 700
+    if ($proc.HasExited) { break }
+    if ((Get-HttpCode "http://${ip}:$p/api/info") -eq 401) { return @{ Proc = $proc; Name = "$($st.Self.DNSName)".Split('.')[0]; Ip = $ip } }
+  }
+  if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+  Say '  Tailscale could not pass the page on, so it opens on this PC only. What it said:' 'Yellow'
+  Get-Content $log, "$log.err" -Tail 6 -ErrorAction SilentlyContinue | ForEach-Object { Say "    $_" 'DarkGray' }
+  return $null
 }
 
 function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
@@ -572,6 +633,26 @@ function Complete-Harness([string]$name) {   # the harness closed: stop Basalt, 
     $do = if ($i -eq 0) { 'stop' } else { 'keep' }
   }
   if ($do -eq 'stop') { Stop-Basalt } else { Say 'Basalt is still running. Stop it with:  qwen4-run.ps1 -Stop' 'DarkGray' }
+}
+
+# Other model servers: a card this size can't hold two models. Asks before it stops them.
+function Stop-OtherEngines {
+  $mine = if (Test-Path $RunF) { (Get-Content $RunF -Raw | ConvertFrom-Json).pid } else { 0 }
+  $all = @(Get-CimInstance Win32_Process -Filter "Name='basalt.exe' OR Name='strata-glimmer.exe' OR Name='llama-server.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $mine -and $_.ParentProcessId -ne $mine })
+  if (-not $all) { return }
+  $names = @($all | ForEach-Object { switch ($_.Name) { 'basalt.exe' { 'Basalt' } 'strata-glimmer.exe' { 'Strata (Muse Glimmer)' } default { 'llama-server' } } } | Select-Object -Unique) -join ' and '
+  $i = Select-Menu "$names is running with another model. Two models rarely fit on one GPU. Stop it?" @('Yes, stop it', 'No, leave it running')
+  if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
+  if ($i -ne 0) { return }
+  foreach ($o in $all) {
+    $id = $o.ProcessId
+    if ($o.Name -eq 'strata-glimmer.exe') {   # its Python server would start it again: stop that one, and the engine with it
+      $up = Get-CimInstance Win32_Process -Filter "ProcessId=$($o.ParentProcessId)" -ErrorAction SilentlyContinue
+      if ($up -and $up.Name -eq 'python.exe') { $id = $up.ProcessId }
+    }
+    try { & taskkill.exe /PID $id /T /F 2>&1 | Out-Null } catch {}
+  }
+  Start-Sleep 2
 }
 
 function Test-Server {   # returns the /health object, or $null if nothing answers
@@ -606,7 +687,8 @@ function Get-SetupProblems {
 function Find-Packs {
   $lm = Get-LMStudioFolder
   if (-not (Test-Path $lm)) { return @() }
-  return @(Get-ChildItem $lm -Recurse -Filter '*.basalt' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 100MB } | Sort-Object Name)
+  return @(Get-ChildItem $lm -Recurse -Filter '*.basalt' -File -ErrorAction SilentlyContinue |
+           Where-Object { $_.Length -gt 100MB -and $_.Name -notmatch 'Muse-Glimmer' } | Sort-Object Name)   # Muse Glimmer has its own runner
 }
 
 function Install-Basalt([switch]$Force) {
@@ -660,7 +742,12 @@ function Install-Python {
     if ($LASTEXITCODE -ne 0) { Fail 'Could not make the Python environment.' }
   }
   Say 'Installing the Python packages Basalt needs...' 'Cyan'
-  & $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $app 'requirements.txt')
+  # Basalt releases up to v0.10 list their packages in requirements.txt, newer ones in pyproject.toml
+  $req = Join-Path $app 'requirements.txt'; $toml = Join-Path $app 'pyproject.toml'
+  if (Test-Path $req) { $what = @('-r', $req) }
+  elseif ((Test-Path $toml) -and [IO.File]::ReadAllText($toml) -match '(?ms)^dependencies\s*=\s*\[(.*?)^\]') { $what = @([regex]::Matches($Matches[1], '(?m)^\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) }
+  else { Fail "Can't tell which Python packages this Basalt needs ($app has no requirements.txt or pyproject.toml)." }
+  & $venvPy -m pip install --disable-pip-version-check -q @what
   if ($LASTEXITCODE -ne 0) { Fail 'pip could not install the requirements (see above).' }
   Say '  done' 'Green'
 }
@@ -779,6 +866,7 @@ $Shortcuts = @(
   @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24' },
   @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27' },
   @{ Name = 'OpenCode + Basalt';    Extra = ' -OpenCode'; Icon = 'shell32.dll,165' },
+  @{ Name = 'OpenCode Web + Basalt'; Extra = ' -OpenCodeWeb'; Icon = 'shell32.dll,17' },
   @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' },
   @{ Name = 'Basalt Settings';      Extra = ' -Settings'; Icon = 'shell32.dll,21' }
 )
@@ -975,9 +1063,10 @@ if ($Setup -or $problems) {
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
 if ($Hermes) { $Harness = if ($SkipPermissions) { 'hermes-yolo' } else { 'hermes' } }
+elseif ($OpenCodeWeb) { $Harness = 'opencode-web' }
 elseif ($OpenCode) { $Harness = if ($SkipPermissions) { 'opencode-yolo' } else { 'opencode' } }
 elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
-  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'web')
+  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'web')
   $def = [string](Get-Setting 'defHarness'); if ($def -eq 'last') { $def = [string](Load-Settings).lastHarness }
   if (-not (Get-Setting 'askHarness') -and $def -in $harnesses) { $h = [Array]::IndexOf($harnesses, $def) }
   else { while ($true) {
@@ -989,6 +1078,7 @@ elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } else
     'Hermes Agent, --yolo (never asks before commands; Hermes still refuses its hard-blocked list)',
     'OpenCode: asks you before commands and file changes (installs the first time)',
     'OpenCode, never asks (OpenCode''s own default: runs commands and edits files freely)',
+    'OpenCode web page: in your browser, here and on your other devices through Tailscale',
     "Basalt web chat (Basalt's own chat page, in your browser)",
     'Settings (defaults for the AI, the harness and the runner)') ([Math]::Max(0, [Array]::IndexOf($harnesses, $def)))
   if ($h -ne $harnesses.Count) { break }
@@ -1070,13 +1160,7 @@ if ($reuse) {
   if ($env:BASALT_TEST_CONFIG_ONLY) { [IO.File]::WriteAllText($ConfigF, $cfgText); Say 'TEST: wrote the config, not starting Basalt'; exit 0 }
   [IO.File]::WriteAllText($ConfigF, $cfgText, (New-Object Text.UTF8Encoding $false))   # Basalt refuses a BOM
 
-  # Muse-Glimmer-Runner's server: an 8 GB card can't hold both models
-  $other = @(Get-Process llama-server -ErrorAction SilentlyContinue)
-  if ($other) {
-    $i = Select-Menu 'llama-server is running (Muse Glimmer, or another llama.cpp model). Both rarely fit on one GPU. Stop it?' @('Yes, stop it', 'No, leave it running')
-    if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
-    if ($i -eq 0) { $other | Stop-Process -Force; Start-Sleep 2 }
-  }
+  Stop-OtherEngines
 
   $env:PATH = (Find-CudaBin) + ';' + $env:PATH
   $exe = Join-Path $s.app 'bin\basalt.exe'
@@ -1144,6 +1228,74 @@ if ($Harness -like 'hermes*') {
   Say ''
   & $HermesExe @hargs @ClaudeArgs
   Complete-Harness 'Hermes'
+  exit 0
+}
+
+# --- OpenCode as a web page --------------------------------------------------------------------------------------------------
+if ($Harness -eq 'opencode-web') {
+  New-Item -ItemType Directory -Force $WorkDir | Out-Null
+  $webAsk = (Get-Setting 'webAsk') -and -not $SkipPermissions
+  Set-OpenCodeConfig $OpenCodeExe $Ctx $webAsk ([IO.Path]::GetFileNameWithoutExtension($Pack)) (Get-Setting 'webLocalOnly')
+  if ($script:OpenCodeV1) { Fail 'The web page needs OpenCode 2. Update it with:  npm install -g @opencode/cli@latest' }
+  $webPort = [int](Get-Setting 'webPort'); $local = "http://127.0.0.1:$webPort"
+  if (Get-NetTCPConnection -State Listen -LocalPort $webPort -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::' }) {
+    Fail "Port $webPort is already in use. Is another OpenCode web page window open? Close it, or pick another port in Settings > OpenCode web page."
+  }
+  if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start the OpenCode web page on $local in $WorkDir on $Pack (ctx $Ctx, ask $webAsk)"; exit 0 }
+  $env:QWEN4_RUNNER_API_KEY = $Key                      # read by OpenCode through {env:...}
+  $env:OPENCODE_PASSWORD = Get-WebPassword   # both only live as long as this window
+  $webLog = Join-Path $Root 'opencode-web.log'
+  Say ''; Say "Starting the OpenCode web page in $WorkDir..." 'Cyan'
+  $webProc = $null; $share = $null
+  try {
+    # -NoNewWindow: closing this window ends the page too, so it never stays open unnoticed
+    $webProc = Start-Process -FilePath $OpenCodeExe -ArgumentList "serve --hostname 127.0.0.1 --port $webPort" -WorkingDirectory $WorkDir -NoNewWindow -PassThru `
+                 -RedirectStandardOutput $webLog -RedirectStandardError "$webLog.err"
+    $up = $false
+    foreach ($i in 1..60) { if ((Get-HttpCode "$local/api/info") -eq 401) { $up = $true; break }; if ($webProc.HasExited) { break }; Start-Sleep -Milliseconds 500 }
+    if (-not $up) { Get-Content $webLog, "$webLog.err" -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }; Fail 'The OpenCode web page did not start (see above).' }
+    if (Get-Setting 'webTailscale') { $share = Start-TailscaleShare $webPort }
+
+    # a link that signs a browser in: it works once, for five minutes (without it the page only says it finds no server)
+    $newLink = {
+      param($base)
+      $basic = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("opencode:$($env:OPENCODE_PASSWORD)"))
+      $pair = try { Invoke-RestMethod "$local/api/pair" -Method Post -ContentType 'application/json' -Headers @{ Authorization = $basic } -Body '{}' -TimeoutSec 15 } catch { $null }
+      if ($pair.code) { "$base/auth/connect/$($pair.code)" }
+    }
+    $link = & $newLink $local
+    if (-not $link) { Fail "OpenCode gave no sign-in link. Log: $webLog" }
+    if (-not $env:BASALT_TEST_NO_BROWSER) { Start-Process $link }
+
+    Say ''
+    Say "On this PC:            $local  (opening in your browser)" 'Green'
+    if ($share) {
+      Say "On your other devices: run opencode-remote.sh. It finds this PC, asks for the page's password once and opens the browser." 'Green'
+      Say '                       For a phone or tablet, press L here: it shows a link that signs in one device.' 'Green'
+    }
+    Say 'The password is in Settings > OpenCode web page.' 'Gray'
+    if ($webAsk) { Say 'OpenCode asks on the page before it runs a command or changes a file.' 'Gray' }
+    else { Say 'Approval prompts are OFF: OpenCode runs commands and edits files on this PC without asking.' 'Yellow' }
+    Say ''
+    Say 'Keep this window open. Press L for a sign-in link, S to stop the page; closing the window stops it too. The PC has to stay awake.' 'Gray'
+    while ($true) {
+      if ($webProc.HasExited) { Say 'The OpenCode web page stopped by itself. Its last lines:' 'Red'; Get-Content $webLog, "$webLog.err" -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }; break }
+      if ($share -and $share.Proc.HasExited) { Say 'Tailscale stopped passing the page on; it still works on this PC. Start this again to share it.' 'Yellow'; $share = $null }
+      $k = ''
+      if ($script:TestQueue.Count) { $k = [string]$script:TestQueue.Dequeue() }
+      elseif ($env:BASALT_TEST_INPUT -or [Console]::IsInputRedirected) { if (Test-Path (Join-Path $Root 'stop-web')) { Remove-Item (Join-Path $Root 'stop-web'); $k = 's' } }   # tests stop it with a file
+      elseif ([Console]::KeyAvailable) { $k = [string][Console]::ReadKey($true).KeyChar }
+      if ($k -eq 's') { break }
+      if ($k -eq 'l') {
+        $link = & $newLink $(if ($share) { "http://$($share.Ip):$webPort" } else { $local })
+        Say "Sign-in link (one device, within five minutes):  $link" 'Cyan'
+      }
+      Start-Sleep -Milliseconds 300
+    }
+  } finally {
+    foreach ($p in @($webProc, $(if ($share) { $share.Proc }))) { if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch {} } }
+  }
+  Complete-Harness 'The web page'
   exit 0
 }
 

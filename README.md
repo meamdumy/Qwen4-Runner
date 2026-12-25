@@ -37,13 +37,14 @@ Open PowerShell in the folder where you want to keep the script, then run:
 irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 ```
 
-Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates six desktop
+Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates seven desktop
 shortcuts:
 
 - **Basalt** asks which way to run the model.
 - **Claude Code + Basalt** starts Basalt and opens Claude Code with the Qwen check.
 - **Hermes + Basalt** starts Basalt and opens Hermes Agent. It installs Hermes the first time.
 - **OpenCode + Basalt** starts Basalt and opens OpenCode. It installs OpenCode the first time.
+- **OpenCode Web + Basalt** opens OpenCode as a web page, on this PC and your other devices.
 - **Basalt Chat** opens the web chat directly.
 - **Basalt Settings** changes the defaults.
 
@@ -74,16 +75,41 @@ The **Basalt** shortcut asks which of these you want:
    project config in `Documents\Claude-work\.opencode\opencode.jsonc`, so your global OpenCode setup is not changed.
    If you put your own config at that path, the script leaves it alone.
 7. **OpenCode that never asks.** This is OpenCode's own default: it runs commands and edits files freely.
-8. **Basalt's web chat** in your browser.
+8. **OpenCode as a web page**, here and on your other devices (see below).
+9. **Basalt's web chat** in your browser.
 
 You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
-(`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts) or `-Web`. Other options:
+(`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts), `-OpenCodeWeb`
+or `-Web`. Other options:
 
 - `-Settings` changes the defaults.
 - `-Status` shows what is installed and running.
 - `-Stop` stops the server and frees the GPU.
 - `-Setup` runs setup again.
 - `-Update` installs the newest Basalt.
+
+## OpenCode as a web page, on your other devices too
+
+Pick **OpenCode web page** in the menu, use the **OpenCode Web + Basalt** shortcut, or run `qwen4-run.ps1 -OpenCodeWeb`. The script starts the
+model and OpenCode's own web page, and signs your browser in. If [Tailscale](https://tailscale.com/download) is installed
+and connected, your other Tailscale devices can open the page as long as the window stays open. Nothing is opened to the
+internet or in Windows Firewall.
+
+On a Mac or Linux computer (or in WSL), with Tailscale signed in to the same account:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/opencode-remote.sh && chmod +x opencode-remote.sh && ./opencode-remote.sh
+```
+
+It finds your PC, asks for the page's password the first time, and opens the page in the default browser. After that,
+`./opencode-remote.sh` is enough. For a phone or tablet, press **L** in the PC's window: it shows a link that signs in one
+device and works for five minutes. Without a sign-in, the page only says that it finds no server.
+
+- **Whoever is signed in can run commands on your PC.** The first start makes a random password. You can change it in
+  Settings > OpenCode web page, and it is saved only in `settings.json` on your PC.
+- OpenCode asks on the page before it runs a command or changes a file, unless you turn that off in Settings.
+- The page only offers the model on your PC. OpenCode's own cloud models are switched off there unless you turn them on.
+- Keep the PC awake. The page stops when it sleeps.
 
 ## Settings
 
@@ -94,6 +120,7 @@ Basalt restarts by itself when it has to.
 |---|---|
 | AI model | model, context size, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
 | Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
+| OpenCode web page | password, whether to ask before commands, cloud models, Tailscale, port |
 | Runner | port, network access, unload when idle, models folder, extra Basalt options |
 
 One entry puts everything back to the defaults. The API key and downloads are under `-Setup`.
@@ -112,5 +139,5 @@ This project isn't affiliated with Basalt, Qwen, NVIDIA, Nous Research, OpenCode
 
 ## License
 
-[MIT](LICENSE). The license covers this script only. Basalt, the model and the other software that setup downloads
+[MIT](LICENSE). The license covers the scripts only. Basalt, the model and the other software that setup downloads
 each come with their own licenses.
