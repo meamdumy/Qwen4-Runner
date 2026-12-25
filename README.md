@@ -95,14 +95,7 @@ model and OpenCode's own web page, and signs your browser in. If [Tailscale](htt
 and connected, your other Tailscale devices can open the page as long as the window stays open. Nothing is opened to the
 internet or in Windows Firewall.
 
-On a Mac or Linux computer (or in WSL), with Tailscale signed in to the same account:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/opencode-remote.sh && chmod +x opencode-remote.sh && ./opencode-remote.sh
-```
-
-It finds your PC, asks for the page's password the first time, and opens the page in the default browser. After that,
-`./opencode-remote.sh` is enough. For a phone or tablet, press **L** in the PC's window: it shows a link that signs in one
+To sign in on another device, press **L** in the PC's window: it shows a link that signs in one
 device and works for five minutes. Without a sign-in, the page only says that it finds no server.
 
 - **Whoever is signed in can run commands on your PC.** The first start makes a random password. You can change it in

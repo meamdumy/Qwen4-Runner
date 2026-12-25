@@ -446,7 +446,7 @@ $SettingDefs = @(
   @{ Group = 'web'; Key = 'webAsk'; Label = 'Ask before commands and changes'; Type = 'yesno'; Default = $true; Help = 'The questions appear on the page.' }
   @{ Group = 'web'; Key = 'webLocalOnly'; Label = 'Only the model on this PC'; Type = 'yesno'; Default = $true; Help = 'No = the page also offers OpenCode''s own cloud models. What you write to those leaves this PC.' }
   @{ Group = 'web'; Key = 'webTailscale'; Label = 'Open it to my Tailscale devices'; Type = 'yesno'; Default = $true; Help = 'Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.' }
-  @{ Group = 'web'; Key = 'webPort'; Label = 'Port of the page'; Type = 'number'; Default = 4096; Min = 1024; Max = 65535; Whole = $true; Help = 'opencode-remote.sh looks for 4096.' }
+  @{ Group = 'web'; Key = 'webPort'; Label = 'Port of the page'; Type = 'number'; Default = 4096; Min = 1024; Max = 65535; Whole = $true; Help = 'Change it only if another program already uses 4096.' }
 
   @{ Group = 'runner'; Key = 'port'; Label = 'Port'; Type = 'number'; Default = 8080; Min = 1024; Max = 65535; Whole = $true }
   @{ Group = 'runner'; Key = 'network'; Label = 'Let other devices use it'; Type = 'yesno'; Default = $false; Help = 'They need the API key, and Windows Firewall must allow the port.' }
@@ -1468,7 +1468,7 @@ if ($Harness -eq 'opencode-web') {
     if (-not $env:BASALT_TEST_NO_BROWSER) { Start-Process $link }
 
     $rows = @(, @('This PC', $local))
-    if ($share) { $rows += , @('Other computers', 'run opencode-remote.sh there; it asks for the password once'); $rows += , @('Phone or tablet', 'press L here for a sign-in link') }
+    if ($share) { $rows += , @('Other devices', 'press L here for a sign-in link') }
     $rows += , @('Password', 'in Settings, under OpenCode web page')
     $rows += , @('Works in', $WorkDir)
     Show-Panel 'OpenCode is open in your browser' $rows 'Keep this window open and the PC awake: closing it stops the page.'
