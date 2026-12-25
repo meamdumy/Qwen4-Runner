@@ -99,87 +99,258 @@ function Get-PackFlags([string]$file, [string]$path = '') {
 $script:TestQueue = New-Object System.Collections.Queue
 if ($env:BASALT_TEST_INPUT) { $env:BASALT_TEST_INPUT.Split('|') | ForEach-Object { $script:TestQueue.Enqueue($_) } }
 
-function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
+# --- The look --------------------------------------------------------------------------------------------------------
+# Every screen is drawn with these few functions. Captured output (and old consoles without colour codes) gets plain text.
+$Brand  = @{ Name = 'Qwen4'; On = 'on Basalt'; Rgb = @(150, 140, 255); Rgb2 = @(60, 180, 210) }   # the header, the accent colour, the end of the line's fade
+$Fancy  = -not [Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal
+$E      = [string][char]27
+$G_BAR  = [string][char]0x2502; $G_LINE = [string][char]0x2501; $G_THIN = [string][char]0x2500; $G_TICK = [string][char]0x2713; $G_X = [string][char]0x2715
+$G_MORE = [string][char]0x2026; $G_IN = [string][char]0x203A; $G_TOP = [string][char]0x250C; $G_END = [string][char]0x2514; $G_LOGO = [string][char]0x25C6
+$script:Trail = @()          # the choices made so far, to draw them again after the window is resized
+$script:HeaderShown = $false
+$script:Fresh = $false       # nothing under the header yet: a menu needs no empty line above it
+
+function Paint([string]$text, [string]$style) {
+  if (-not $Fancy -or -not $text) { return $text }
+  $c = switch ($style) {
+    'accent' { "38;2;$($Brand.Rgb -join ';')" } 'pick' { "1;38;2;$($Brand.Rgb -join ';')" }
+    'bold' { '1' } 'dim' { '90' } 'ok' { '32' } 'warn' { '33' } 'bad' { '91' } 'key' { '7' }
+    'bar' { "1;38;2;$((0..2 | ForEach-Object { [int](255 - (255 - $Brand.Rgb[$_]) * 0.7) }) -join ';');48;2;$((0..2 | ForEach-Object { [int](18 + $Brand.Rgb[$_] * 0.2) }) -join ';')" }   # the selected line: its own background, so it reads well on any theme
+    default { '0' }
+  }
+  return "$E[${c}m$text$E[0m"
+}
+function Get-Width { try { return [Math]::Max(40, [Math]::Min(100, [Console]::WindowWidth - 3)) } catch { return 100 } }
+function Limit([string]$text, [int]$width) {
+  if ($text.Length -le $width) { return $text }
+  if ($width -lt 2) { return '' }
+  return $text.Substring(0, $width - 1).TrimEnd() + $G_MORE
+}
+function Split-Lines([string]$text, [int]$width) {   # wraps between words
+  foreach ($line in $text.Split("`n")) {
+    $line = $line.TrimEnd()
+    while ($line.Length -gt $width) {
+      $cut = $line.LastIndexOf(' ', $width); if ($cut -lt $width / 3) { $cut = $width }
+      $line.Substring(0, $cut).TrimEnd(); $line = $line.Substring($cut).TrimStart()
+    }
+    $line
+  }
+}
+
+# One message. The colour says what it is: Green = done, Cyan = under way, Yellow = look at this, Red = failed.
+function Say([string]$text, [string]$color = 'Gray') {
+  if (-not $Fancy) { Write-Host $text -ForegroundColor $color; return }
+  if (-not $text.Trim()) { Write-Host ''; return }
+  $script:Fresh = $false
+  $mark = switch ($color) { 'Green' { Paint $G_TICK 'ok' } 'Cyan' { Paint $G_IN 'pick' } 'Yellow' { Paint '!' 'warn' } 'Red' { Paint $G_X 'bad' } default { ' ' } }
+  $style = switch ($color) { 'DarkGray' { 'dim' } 'Red' { 'bad' } default { '' } }
+  foreach ($line in @(Split-Lines $text.TrimStart() ((Get-Width) - 4))) {
+    Write-Host "  $mark $(if ($style) { Paint $line $style } else { $line })"; $mark = ' '
+  }
+}
+function Show-Row([string]$label, [string]$value, [string]$note = '') {   # a finished step:  (tick) Context   64K
+  if (-not $Fancy) { Say "$label`: $value$(if ($note) { "  ($note)" })"; return }
+  $room = (Get-Width) - 16; $v = Limit $value $room; $n = if ($note) { Limit $note ($room - $v.Length - 2) } else { '' }
+  $line = "  $(Paint $G_TICK 'ok') $(Paint $label.PadRight(10) 'dim') $v$(if ($n) { "  $(Paint $n 'dim')" })"
+  $script:Trail += $line; $script:Fresh = $false; Write-Host $line
+}
+function Get-HeaderText {
+  $w = Get-Width; $right = $Brand.Info
+  $left = "$($Brand.Name) $($Brand.On)"; if ($left.Length + $right.Length + 6 -gt $w) { $right = '' }
+  $gap = ' ' * [Math]::Max(1, $w - 2 - $left.Length - $right.Length)
+  $rule = New-Object Text.StringBuilder
+  for ($i = 0; $i -lt $w; $i += 2) {   # the line fades from one colour to the other
+    $rgb = 0..2 | ForEach-Object { [int]($Brand.Rgb[$_] + ($Brand.Rgb2[$_] - $Brand.Rgb[$_]) * $i / $w) }
+    [void]$rule.Append("$E[38;2;$($rgb -join ';')m$($G_LINE * [Math]::Min(2, $w - $i))")
+  }
+  return "`n  $(Paint $G_LOGO 'accent') $(Paint $Brand.Name 'bold') $(Paint $Brand.On 'dim')$gap$(Paint $right 'dim')`n  $rule$E[0m`n"
+}
+function Show-Header {   # a clean window with the name on top
+  if (-not $Fancy) { return }
+  if (-not $Brand.Info) {
+    $v = [string](Load-Settings).version
+    $card = "$(& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)".Split(',')
+    if ($card.Count -eq 2) { $v += "$(if ($v) { "  $G_DOT  " })$($card[0].Trim() -replace '^NVIDIA (GeForce )?', '')  $([math]::Round([int]$card[1] / 1024)) GB" }
+    $Brand.Info = $v
+  }
+  try { $Host.UI.RawUI.WindowTitle = "$($Brand.Name) $($Brand.On)" } catch {}
+  $script:Trail = @(); $script:HeaderShown = $true; $script:Fresh = $true
+  [Console]::Write("$E[2J$E[H"); Write-Host (Get-HeaderText)
+}
+function Show-Panel([string]$title, $rows, [string]$note = '') {   # $rows: label, value pairs
+  if (-not $Fancy) { Say ''; Say $title; foreach ($r in $rows) { Say "  $($r[0]): $($r[1])" }; if ($note) { Say $note }; Say ''; return }
+  $bar = Paint $G_BAR 'accent'; $pad = 2 + ($rows | ForEach-Object { $_[0].Length } | Measure-Object -Maximum).Maximum
+  Write-Host ''; Write-Host "  $(Paint $G_TOP 'accent') $(Paint $title 'bold')"; Write-Host "  $bar"
+  foreach ($r in $rows) {
+    $label = $r[0].PadRight($pad)
+    foreach ($line in @(Split-Lines $r[1] ((Get-Width) - $pad - 5))) { Write-Host "  $bar  $(Paint $label 'dim')$line"; $label = ' ' * $pad }
+  }
+  if ($note) { Write-Host "  $bar"; foreach ($line in @(Split-Lines $note ((Get-Width) - 5))) { Write-Host "  $bar  $(Paint $line 'dim')" } }
+  Write-Host "  $(Paint $G_END 'accent')"
+}
+function Show-Cursor([bool]$on) { if ($Fancy) { try { [Console]::CursorVisible = $on } catch {} } }
+function Show-Keys($keys) {   # $keys: key, what it does pairs
+  if (-not $Fancy) { Say (($keys | ForEach-Object { "$($_[0]) = $($_[1])" }) -join ', '); return }
+  Write-Host "    $(($keys | ForEach-Object { "$(Paint " $($_[0]) " 'key') $($_[1])" }) -join '     ')"; Write-Host ''; Show-Cursor $false
+}
+# The loading line. How long it took last time makes the bar honest: it fills up in about that time.
+function Show-Loading([int]$secs) {
+  if (-not $Fancy) { Write-Host ("`r  loading... {0}s" -f $secs) -NoNewline; return }
+  $usual = [Math]::Max(2, [int]$(if ((Load-Settings).lastLoadSeconds) { (Load-Settings).lastLoadSeconds } else { 20 }))
+  Show-Cursor $false
+  $cells = 32; $full = [int]($cells * [Math]::Min(0.97, $secs / $usual))
+  [Console]::Write("`r  $(Paint $G_IN 'pick') $(Paint 'Loading'.PadRight(10) 'dim') $(Paint ($G_LINE * $full) 'accent')$(Paint ($G_THIN * ($cells - $full)) 'dim')  $secs s$(Paint "  usually about $usual s" 'dim')$E[K")
+}
+function Complete-Loading([int]$secs) {
+  if (-not $Fancy) { Write-Host ("`r  ready after {0}s            " -f $secs) -ForegroundColor Green; return }
+  Save-Setting lastLoadSeconds $secs; Show-Cursor $true
+  [Console]::Write("`r$E[K"); Show-Row 'Ready' "after $secs s"
+}
 function Fail([string]$text) {
-  Say ''; Say $text 'Red'
-  if (-not $script:TestQueue.Count -and -not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+  Show-Cursor $true; Say ''; Say $text 'Red'
+  if (-not $script:TestQueue.Count -and -not [Console]::IsInputRedirected) {
+    if ($Fancy) { Say ''; Write-Host "    $(Paint ' Enter ' 'key') close"; [void][Console]::ReadLine() } else { [void](Read-Host 'Press Enter to close') }
+  }
   exit 1
 }
 
 function Read-Line([string]$prompt, [switch]$Secret) {
   if ($script:TestQueue.Count) { $v = [string]$script:TestQueue.Dequeue(); Write-Host "${prompt}: (test input)"; if ($v -eq '<enter>') { return '' } return $v }
+  if ($Fancy) { Say $prompt; Write-Host "  $(Paint $G_SEL 'pick') " -NoNewline }
   if ($Secret) {
-    $s = Read-Host -Prompt $prompt -AsSecureString
+    $s = if ($Fancy) { Read-Host -AsSecureString } else { Read-Host -Prompt $prompt -AsSecureString }
     $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
     try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
   }
+  if ($Fancy) { return [Console]::ReadLine() }
   return Read-Host -Prompt $prompt
 }
 
-function Read-MenuKey {
+function Read-MenuKey {   # 'Resize' when the window got another width while waiting
   if ($script:TestQueue.Count) { return [string]$script:TestQueue.Dequeue() }
+  $size = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+  while (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 40; if ("$([Console]::WindowWidth)x$([Console]::WindowHeight)" -ne $size) { return 'Resize' } }
   $k = [Console]::ReadKey($true)
   switch ($k.Key) {
     'UpArrow' { return 'Up' } 'DownArrow' { return 'Down' } 'Enter' { return 'Enter' } 'Escape' { return 'Esc' }
+    'Home' { return 'Home' } 'End' { return 'End' }
     default   { return [string]$k.KeyChar }
   }
 }
 
-# Arrow-key selector, like Claude Code's own prompts. Returns the chosen index, or -1 on Esc.
-function Select-Menu([string]$title, [string[]]$items, [int]$default = 0) {
+# Arrow-key selector. Returns the chosen index, or -1 on Esc. It draws in place and clears itself when it is done.
+#   -Notes  a grey remark behind each item      -Heads  @{ index = 'group title' }
+#   -Help   one text per item, shown under the list while that item is selected
+#   -Plain  items that are not worth noticing (settings still on their default) have a grey remark, the others a bright one
+function Select-Menu([string]$title, [string[]]$items, [int]$default = 0, [string[]]$Notes = @(), [hashtable]$Heads = @{}, [string[]]$Help = @(), $Plain = $null, [string]$Leave = 'cancel') {
   $n = $items.Count; $sel = [Math]::Max(0, [Math]::Min($default, $n - 1))
-  Say ''; Say $title 'Yellow'; Say ''
-  $interactive = $script:TestQueue.Count -or -not [Console]::IsInputRedirected
-  if (-not $interactive) {   # no keyboard: type a number
-    for ($i = 0; $i -lt $n; $i++) { Say ("  {0}. {1}" -f ($i + 1), $items[$i]) }
-    $pick = Read-Host "Number [$($sel + 1)]"
-    if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $n) { $sel = [int]$pick - 1 }
+  $move = {
+    param($key)
+    switch -Regex ($key) {
+      '^(Up|k)$'   { return ($sel - 1 + $n) % $n }
+      '^(Down|j)$' { return ($sel + 1) % $n }
+      '^Home$'     { return 0 }
+      '^End$'      { return $n - 1 }
+      '^[0-9]$'    { $to = if ($key -eq '0') { 9 } else { [int]$key - 1 }; if ($to -lt $n) { return $to } }
+    }
     return $sel
   }
-  if ([Console]::IsOutputRedirected) {   # output captured (tests): print each state instead of redrawing in place
-    while ($true) {
-      for ($i = 0; $i -lt $n; $i++) { Say ("{0} {1}. {2}" -f $(if ($i -eq $sel) { $G_SEL } else { ' ' }), ($i + 1), $items[$i]) }
+  if (-not $Fancy -or ([Console]::IsInputRedirected -and -not $script:TestQueue.Count)) {
+    $text = @(for ($i = 0; $i -lt $n; $i++) { "$($i + 1). $($items[$i])$(if ($Notes[$i]) { "  ($($Notes[$i]))" })" })
+    Say ''; Say $title 'Yellow'; Say ''
+    if (-not $script:TestQueue.Count) {   # no arrow keys here: type a number
+      for ($i = 0; $i -lt $n; $i++) { if ($Heads[$i]) { Say "  $($Heads[$i])" }; Say "  $($text[$i])" }
+      $pick = Read-Host "Number [$($sel + 1)]"
+      if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $n) { $sel = [int]$pick - 1 }
+      return $sel
+    }
+    while ($true) {   # tests: print each state instead of redrawing in place
+      for ($i = 0; $i -lt $n; $i++) { if ($Heads[$i]) { Say "  $($Heads[$i])" }; Say ("{0} {1}" -f $(if ($i -eq $sel) { $G_SEL } else { ' ' }), $text[$i]) }
       $key = Read-MenuKey
-      switch -Regex ($key) {
-        '^(Up|k)$'   { $sel = ($sel - 1 + $n) % $n }
-        '^(Down|j)$' { $sel = ($sel + 1) % $n }
-        '^[1-9]$'    { if ([int]$key -le $n) { $sel = [int]$key - 1 } }
-        '^Enter$'    { return $sel }
-        '^Esc$'      { return -1 }
+      if ($key -eq 'Enter') { return $sel }; if ($key -eq 'Esc') { return -1 }
+      $sel = & $move $key; Say '--'
+    }
+  }
+  $col = ($items | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
+  $helpRows = 0
+  $drawn = 0
+  $build = {
+    $w = Get-Width; $high = [Math]::Max(8, [Console]::WindowHeight - 1)
+    $textW = [Math]::Min($col, $w - 8); $noteW = $w - 8 - $textW - 3
+    $helpRows = 0; foreach ($h in $Help) { $helpRows = [Math]::Max($helpRows, @(Split-Lines "$h" ($w - 4)).Count) }
+    $top = @(Split-Lines $title ($w - 2) | ForEach-Object { "  $(Paint $_ 'bold')" }) + ''
+    $foot = @('')
+    if ($helpRows) {
+      $mine = @(Split-Lines "$($Help[$sel])" ($w - 4) | ForEach-Object { "    $(Paint $_ 'dim')" })
+      $foot += $mine; for ($i = $mine.Count; $i -lt $helpRows; $i++) { $foot += '' }
+      $foot += ''
+    }
+    $room = $high - $top.Count - $foot.Count - 1
+    foreach ($airy in $true, $false) {   # without the empty lines between groups when the window is low
+      $body = @(); $at = 0
+      for ($i = 0; $i -lt $n; $i++) {
+        if ($Heads.ContainsKey($i)) { if ($airy -and $i) { $body += '' }; if ($Heads[$i]) { $body += "    $(Paint $Heads[$i] 'accent')" } }
+        $num = if ($n -gt 10) { '' } elseif ($i -lt 9) { "$($i + 1)  " } else { '0  ' }
+        $t = (Limit $items[$i] $textW).PadRight($textW); $note = if ($Notes[$i] -and $noteW -ge 8) { Limit $Notes[$i] $noteW } else { '' }
+        if ($i -eq $sel) { $at = $body.Count; $body += "  $(Paint "$G_SEL $num$t   $note".PadRight($w) 'bar')" }
+        else { $body += "    $(Paint $num 'dim')$t   $(if ($null -ne $Plain -and -not $Plain[$i]) { $note } else { Paint $note 'dim' })" }
       }
-      Say '--'
+      if ($body.Count -le $room) { break }
+      if ($airy) { $top = @($top | Select-Object -SkipLast 1); $foot = @($foot | Select-Object -Skip 1); $room += 2 }
     }
-  }
-  $width = [Math]::Max(20, [Console]::WindowWidth - 1)
-  for ($i = 0; $i -le $n; $i++) { Write-Host '' }       # make room first, so scrolling can't move the menu
-  $top = [Console]::CursorTop - ($n + 1)
-  $draw = {
-    for ($i = 0; $i -lt $n; $i++) {
-      [Console]::SetCursorPosition(0, $top + $i)
-      if ($i -eq $sel) { Write-Host ("$G_SEL {0}. {1}" -f ($i + 1), $items[$i]).PadRight($width).Substring(0, $width) -ForegroundColor Cyan -NoNewline }
-      else             { Write-Host ("  {0}. {1}" -f ($i + 1), $items[$i]).PadRight($width).Substring(0, $width) -NoNewline }
+    $more = ''
+    if ($body.Count -gt $room) {
+      $room = [Math]::Max(1, $room); $from = [Math]::Max(0, [Math]::Min($at - [int]($room / 2), $body.Count - $room))
+      $more = "     $G_MORE $($body.Count - $room) more"; $body = $body[$from..($from + $room - 1)]
     }
-    [Console]::SetCursorPosition(0, $top + $n)
-    Write-Host ("$G_UP/$G_DN to move $G_DOT enter to confirm $G_DOT esc to cancel").PadRight($width).Substring(0, $width) -ForegroundColor DarkGray -NoNewline
+    $foot += "    $(Paint "$G_UP$G_DN move   $(if ($n -le 10) { "1-$(if ($n -eq 10) { '0' } else { $n }) jump   " })Enter choose   Esc $Leave$more" 'dim')"
+    $top + $body + $foot
   }
+  $erase = { if ($drawn) { "`r$(if ($drawn -gt 1) { "$E[$($drawn - 1)A" })$E[J" } else { '' } }
   try { [Console]::CursorVisible = $false } catch {}
+  $wide = [Console]::WindowWidth; $gapped = -not $script:Fresh
+  if ($gapped) { Write-Host '' }
   try {
     while ($true) {
-      & $draw
+      $lines = @(& $build)
+      [Console]::Write("$(& $erase)$($lines -join "`r`n")"); $drawn = $lines.Count
       $key = Read-MenuKey
-      switch -Regex ($key) {
-        '^(Up|k)$'   { $sel = ($sel - 1 + $n) % $n; continue }
-        '^(Down|j)$' { $sel = ($sel + 1) % $n; continue }
-        '^[1-9]$'    { if ([int]$key -le $n) { $sel = [int]$key - 1 }; continue }
-        '^Enter$'    { [Console]::SetCursorPosition(0, $top + $n + 1); return $sel }
-        '^Esc$'      { [Console]::SetCursorPosition(0, $top + $n + 1); return -1 }
+      if ($key -eq 'Resize') {
+        if ([Console]::WindowWidth -ne $wide -and $script:HeaderShown) {   # lines were wrapped again: start with a clean window
+          $wide = [Console]::WindowWidth
+          [Console]::Write("$E[2J$E[H"); Write-Host (Get-HeaderText); foreach ($t in $script:Trail) { Write-Host $t }; $gapped = $script:Trail.Count -gt 0; if ($gapped) { Write-Host '' }; $drawn = 0
+        }
+        continue
       }
+      if ($key -in 'Enter', 'Esc') {
+        [Console]::Write("$(& $erase)$(if ($gapped) { "$E[1A" })")
+        if ($key -eq 'Enter') { return $sel } else { return -1 }
+      }
+      $sel = & $move $key
     }
   } finally { try { [Console]::CursorVisible = $true } catch {} }
 }
 
+# A typed value, with the same in-place look:  title, help, what Enter and - do. It clears itself too.
+function Read-Field([string]$title, [string]$now, [string]$help, [string]$blank, [string]$problem) {
+  if (-not $Fancy -or $script:TestQueue.Count) {
+    if ($help) { Say "  $help" 'DarkGray' }
+    if ($problem) { Say "  $problem" 'Yellow' }
+    return Read-Line "$title, now $now. New value (Enter = no change, - = $blank)"
+  }
+  $w = Get-Width
+  $lines = @(if (-not $script:Fresh) { '' }) + @("  $(Paint $title 'bold')", '') + @(if ($help) { @(Split-Lines $help ($w - 4) | ForEach-Object { "    $(Paint $_ 'dim')" }) + '' })
+  $lines += "    $(Paint 'Now  ' 'dim')   $now"; $lines += ''; $lines += "    $(Paint ' Enter ' 'key') keep it     $(Paint ' - ' 'key') default ($blank)"; $lines += ''
+  if ($problem) { $lines += "  $(Paint '!' 'warn') $problem"; $lines += '' }
+  Write-Host ($lines -join "`r`n"); Write-Host "  $(Paint $G_SEL 'pick') " -NoNewline
+  $in = [Console]::ReadLine()
+  $used = $lines.Count + 1 + [Math]::Floor((4 + "$in".Length) / [Console]::WindowWidth)
+  [Console]::Write("$E[${used}A`r$E[J")
+  return $in
+}
+
 function Load-Settings {
-  if (Test-Path $SettingsF) { try { return Get-Content $SettingsF -Raw | ConvertFrom-Json } catch {} }
+  if ($SettingsF -and (Test-Path $SettingsF)) { try { return Get-Content $SettingsF -Raw | ConvertFrom-Json } catch {} }
   return [pscustomobject]@{}
 }
 function Save-Setting([string]$name, $value) {
@@ -194,9 +365,8 @@ function Save-Setting([string]$name, $value) {
 function Select-InstallFolder {
   $docs = [Environment]::GetFolderPath('MyDocuments')
   $choices = @([IO.Path]::Combine($HOME, $AppName), [IO.Path]::Combine($docs, $AppName))
-  $docsNote = if ($docs -match 'OneDrive') { '  (synced by OneDrive: uploads ~3 GB)' } else { '' }
-  $i = Select-Menu "Where should the $AppName folder go? (about 3 GB; the model itself goes in LM Studio's models folder)" @(
-    "$($choices[0])  (recommended)", "$($choices[1])$docsNote", 'Somewhere else (pick a folder)...')
+  $i = Select-Menu "Where should the $AppName folder go?" @($choices[0], $choices[1], 'Somewhere else...') -Notes @('recommended', $(if ($docs -match 'OneDrive') { 'synced by OneDrive' }), 'pick a folder') `
+    -Help @("It takes about 3 GB. The model itself goes in LM Studio's models folder.", "It takes about 3 GB$(if ($docs -match 'OneDrive') { ', which OneDrive would upload' }). The model itself goes in LM Studio's models folder.", "It takes about 3 GB. The model itself goes in LM Studio's models folder.")
   if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
   if ($i -lt 2) { return $choices[$i] }
   $parent = $null
@@ -221,6 +391,7 @@ function Select-InstallFolder {
 
 if (-not $Root) {
   if ($Stop -or $Status) { Say "$AppName is not set up yet. Run this script without options to set it up."; exit 0 }
+  Show-Header
   $Root = Select-InstallFolder
   New-Item -ItemType Directory -Force $Root | Out-Null
   [IO.File]::WriteAllText($Pointer, $Root, (New-Object Text.UTF8Encoding $false))
@@ -304,33 +475,33 @@ function Format-Setting($def) {
 }
 
 function Edit-Setting($def) {
-  if ($def.Help) { Say ''; Say "  $($def.Help)" 'DarkGray' }
   $now = Get-Setting $def.Key
   if ($def.Type -in 'yesno', 'choice', 'model') {
     if ($def.Type -eq 'yesno') { $values = @($true, $false); $names = @('Yes', 'No') }
     elseif ($def.Type -eq 'choice') { $values = $def.Values; $names = $def.Names }
     else { $found = @(Find-Packs); $values = @('last') + @($found | ForEach-Object { $_.FullName }); $names = @('same as last time') + @($found | ForEach-Object { $_.BaseName }) }
     $at = 0; for ($i = 0; $i -lt $values.Count; $i++) { if ("$($values[$i])" -eq "$now") { $at = $i } }
-    $i = Select-Menu $def.Label $names $at
+    $i = Select-Menu "Settings  $G_IN  $($SettingGroups[$def.Group])  $G_IN  $($def.Label)" $names $at -Help (@($def.Help) * $names.Count) -Leave 'back'
     if ($i -ge 0) { Save-Setting $def.Key $values[$i] }
     return
   }
   $blank = if ($def.Blank) { $def.Blank } elseif ($null -ne $def.Default) { $def.Default } else { 'model default' }
+  $problem = ''
   while ($true) {
-    $in = "$(Read-Line "$($def.Label), now $(Format-Setting $def). New value (Enter = no change, - = $blank)")".Trim()
+    $in = "$(Read-Field "Settings  $G_IN  $($SettingGroups[$def.Group])  $G_IN  $($def.Label)" (Format-Setting $def) $def.Help $blank $problem)".Trim()
     if (-not $in) { return }
     if ($in -eq '-') { Save-Setting $def.Key $null; return }
     if ($def.Type -eq 'number') {
       $n = 0.0
       $ok = [double]::TryParse($in.Replace(',', '.'), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)
       if (-not $ok -or $n -lt $def.Min -or $n -gt $def.Max -or ($def.Whole -and $n -ne [Math]::Floor($n))) {
-        Say "  Type a $(if ($def.Whole) { 'whole ' })number from $($def.Min) to $($def.Max)." 'Yellow'; continue
+        $problem = "Type a $(if ($def.Whole) { 'whole ' })number from $($def.Min) to $($def.Max)."; continue
       }
       Save-Setting $def.Key $(if ($def.Whole) { [int]$n } else { $n }); return
     }
     if ($def.Type -eq 'folder') {
       $in = [Environment]::ExpandEnvironmentVariables($in.Trim('"'))
-      if (-not [IO.Path]::IsPathRooted($in) -or -not (Test-Path ([IO.Path]::GetPathRoot($in)))) { Say '  Type a full folder path, for example D:\Work.' 'Yellow'; continue }
+      if (-not [IO.Path]::IsPathRooted($in) -or -not (Test-Path ([IO.Path]::GetPathRoot($in)))) { $problem = 'Type a full folder path, for example D:\Work.'; continue }
     }
     Save-Setting $def.Key $in; return
   }
@@ -340,19 +511,23 @@ function Edit-Settings {
   $at = 0
   while ($true) {
     $keys = @($SettingGroups.Keys)
-    $i = Select-Menu 'Settings: what do you want to change?' (@($SettingGroups.Values) + @('Put everything back to the defaults', 'Done')) $at
+    $what = @($keys | ForEach-Object { @{ ai = 'model, context size, thinking, temperature'; basalt = 'GPU memory, layers in RAM, chat memory format'; harness = 'which one opens, work folder, extra options'
+        web = 'password, permissions, Tailscale'; runner = 'port, other devices, models folder' }[$_] })
+    $i = Select-Menu 'Settings' (@($SettingGroups.Values) + @('Reset everything', 'Done')) $at -Notes ($what + @('back to the defaults; your API key and models stay', '')) -Heads @{ $keys.Count = '' } -Leave 'back'
     if ($i -lt 0 -or $i -eq $keys.Count + 1) { return }
     if ($i -eq $keys.Count) {
-      if ((Select-Menu 'Put all settings back to the defaults? (your API key and models stay)' @('No', 'Yes, reset them')) -eq 1) {
+      if ((Select-Menu 'Put all settings back to the defaults?' @('No', 'Yes, reset them') -Help (@('Your API key and models stay.') * 2) -Leave 'back') -eq 1) {
         foreach ($d in $SettingDefs) { if ($null -ne (Load-Settings).($d.Key)) { Save-Setting $d.Key $(if ($d.Key -eq 'network') { $false } else { $null }) } }
-        Say '  Done: everything is back to the defaults.' 'Green'
+        Say 'Everything is back to the defaults.' 'Green'
       }
       continue
     }
     $at = $i; $row = 0
     $defs = @($SettingDefs | Where-Object { $_.Group -eq $keys[$i] })
     while ($true) {
-      $r = Select-Menu "$($SettingGroups[$keys[$i]]) settings (Enter to change one)" (@($defs | ForEach-Object { '{0,-31} {1}' -f $_.Label, (Format-Setting $_) }) + 'Back') $row
+      $now = Load-Settings
+      $r = Select-Menu "Settings  $G_IN  $($SettingGroups[$keys[$i]])" (@($defs | ForEach-Object { $_.Label }) + 'Back') $row -Notes @($defs | ForEach-Object { Format-Setting $_ }) -Help (@($defs | ForEach-Object { "$($_.Help)" }) + '') `
+        -Plain (@($defs | ForEach-Object { $null -eq $now.($_.Key) -or "$($now.($_.Key))" -in '', "$($_.Default)" }) + $true) -Heads @{ $defs.Count = '' } -Leave 'back'
       if ($r -lt 0 -or $r -eq $defs.Count) { break }
       $row = $r; Edit-Setting $defs[$r]
     }
@@ -604,7 +779,7 @@ function Start-TailscaleShare([int]$p) {   # @{ Proc; Name; Ip }, or $null when 
   $ErrorActionPreference = 'Continue'
   $st = try { (& $ts status --json 2>$null) -join "`n" | ConvertFrom-Json } catch { $null }
   if ("$($st.BackendState)" -ne 'Running') {
-    if ((Select-Menu 'Tailscale is not connected. Connect it now, so your other devices can open the page?' @('Yes', 'No, this PC only')) -ne 0) { return $null }
+    if ((Select-Menu 'Tailscale is not connected. Connect it now?' @('Yes', 'No') -Notes @('your other devices can open the page', 'the page opens on this PC only')) -ne 0) { return $null }
     & $ts up | Out-Host
     $st = try { (& $ts status --json 2>$null) -join "`n" | ConvertFrom-Json } catch { $null }
     if ("$($st.BackendState)" -ne 'Running') { Say '  Tailscale did not connect, so the page opens on this PC only.' 'Yellow'; return $null }
@@ -629,7 +804,7 @@ function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -To
 function Complete-Harness([string]$name) {   # the harness closed: stop Basalt, keep it, or ask (Settings > Harness)
   $do = Get-Setting 'afterClose'
   if ($do -eq 'ask') {
-    $i = Select-Menu "$name closed. Keep Basalt running?" @('Stop Basalt (frees the GPU and RAM)', 'Keep it running (the next launch starts instantly)')
+    $i = Select-Menu "$name closed. Keep Basalt running?" @('Stop it', 'Keep it running') -Notes @('frees the GPU', 'the next launch starts at once')
     $do = if ($i -eq 0) { 'stop' } else { 'keep' }
   }
   if ($do -eq 'stop') { Stop-Basalt } else { Say 'Basalt is still running. Stop it with:  qwen4-run.ps1 -Stop' 'DarkGray' }
@@ -641,7 +816,7 @@ function Stop-OtherEngines {
   $all = @(Get-CimInstance Win32_Process -Filter "Name='basalt.exe' OR Name='strata-glimmer.exe' OR Name='llama-server.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $mine -and $_.ParentProcessId -ne $mine })
   if (-not $all) { return }
   $names = @($all | ForEach-Object { switch ($_.Name) { 'basalt.exe' { 'Basalt' } 'strata-glimmer.exe' { 'Strata (Muse Glimmer)' } default { 'llama-server' } } } | Select-Object -Unique) -join ' and '
-  $i = Select-Menu "$names is running with another model. Two models rarely fit on one GPU. Stop it?" @('Yes, stop it', 'No, leave it running')
+  $i = Select-Menu "$names is running with another model. Stop it?" @('Yes, stop it', 'No, leave it running') -Help (@('Two models rarely fit on one GPU.') * 2)
   if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
   if ($i -ne 0) { return }
   foreach ($o in $all) {
@@ -755,7 +930,7 @@ function Install-Python {
 function Set-ApiKey([switch]$Ask) {
   if ((Get-ApiKey) -and -not $Ask) { return }
   Say ''
-  Say 'Basalt API key: Claude Code sends it to Basalt, and any other device that uses Basalt needs it too.' 'Yellow'
+  Say 'Basalt API key: Claude Code sends it to Basalt, and any other device that uses Basalt needs it too.'
   $k = (Read-Line 'Paste an API key, or press Enter to make a new one' -Secret).Trim()
   if (-not $k) {
     $bytes = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -767,9 +942,7 @@ function Set-ApiKey([switch]$Ask) {
 }
 
 function Set-Network {
-  $i = Select-Menu 'Should other devices (your laptop) be able to use Basalt too?' @(
-    'No, only this PC (safest)',
-    'Yes, also devices on my network or Tailscale (needs the API key)')
+  $i = Select-Menu 'Should other devices be able to use Basalt too?' @('No, only this PC', 'Yes, also my network and Tailscale') -Notes @('safest', 'needs the API key')
   if ($i -lt 0) { return }
   Save-Setting network ([bool]($i -eq 1))
   if ($i -eq 1) {
@@ -794,8 +967,8 @@ function Get-HfCommand {
 
 function Get-Model {
   $lm = Get-LMStudioFolder
-  $items = @($Catalog | ForEach-Object { "{0}  ({1} GB)" -f $_.Name, $_.GB }) + 'Skip for now'
-  $i = Select-Menu 'Download a Basalt model into your LM Studio folder?' $items
+  $items = @($Catalog | ForEach-Object { $_.Name }) + 'Skip for now'
+  $i = Select-Menu 'Download a Basalt model into your LM Studio folder?' $items -Notes @($Catalog | ForEach-Object { "$($_.GB) GB" })
   if ($i -lt 0 -or $i -ge $Catalog.Count) { return }
   $m = $Catalog[$i]
   $dir = Join-Path $lm ($m.Repo -replace '/', '\')
@@ -826,8 +999,8 @@ function Get-Model {
 # 8 GB it measured 84.6 tok/s against 78.0 for the built-in MTP drafter (code 93 vs 80, prose 76 vs 79).
 function Add-Dflash2([string]$pack) {
   if ([IO.Path]::GetFileName($pack) -notmatch 'Qwen4-35B-A3B' -or (Test-Dflash2 $pack)) { return }
-  $i = Select-Menu "Add the DFlash 2 drafter to $([IO.Path]::GetFileName($pack))? (faster, most of all for code; 750 MB download, can be undone)" @(
-    'Yes, add it (recommended)', 'No, keep the built-in MTP drafter')
+  $i = Select-Menu "Add the DFlash 2 drafter to $([IO.Path]::GetFileName($pack))?" @('Yes, add it', 'No, keep the built-in MTP drafter') -Notes @('recommended') `
+    -Help (@('Faster, most of all for code. A 750 MB download that can be undone.') * 2)
   if ($i -ne 0) { return }
   $run = if (Test-Path $RunF) { try { Get-Content $RunF -Raw | ConvertFrom-Json } catch { $null } }
   if ($run -and $run.model -eq $pack) { Stop-Basalt }   # Basalt must not have the file open
@@ -862,37 +1035,65 @@ function Add-Dflash2([string]$pack) {
 
 # Desktop shortcuts: "Basalt" asks which harness; the others start Basalt and go straight to one harness
 $Shortcuts = @(
-  @{ Name = 'Basalt';               Extra = '';         Icon = 'cmd.exe,0' },
-  @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24' },
-  @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27' },
-  @{ Name = 'OpenCode + Basalt';    Extra = ' -OpenCode'; Icon = 'shell32.dll,165' },
-  @{ Name = 'OpenCode Web + Basalt'; Extra = ' -OpenCodeWeb'; Icon = 'shell32.dll,17' },
-  @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13' },
-  @{ Name = 'Basalt Settings';      Extra = ' -Settings'; Icon = 'shell32.dll,21' }
+  @{ Name = 'Basalt';               Extra = '';         Icon = 'cmd.exe,0'; Glyph = 0xE735 },
+  @{ Name = 'Claude Code + Basalt'; Extra = ' -Claude'; Icon = 'shell32.dll,24'; Glyph = 0xE943 },
+  @{ Name = 'Hermes + Basalt';      Extra = ' -Hermes'; Icon = 'shell32.dll,27'; Glyph = 0xE99A },
+  @{ Name = 'OpenCode + Basalt';    Extra = ' -OpenCode'; Icon = 'shell32.dll,165'; Glyph = 0xE756 },
+  @{ Name = 'OpenCode Web + Basalt'; Extra = ' -OpenCodeWeb'; Icon = 'shell32.dll,17'; Glyph = 0xE774 },
+  @{ Name = 'Basalt Chat';          Extra = ' -Web';    Icon = 'shell32.dll,13'; Glyph = 0xE8BD },
+  @{ Name = 'Basalt Settings';      Extra = ' -Settings'; Icon = 'shell32.dll,21'; Glyph = 0xE713 }
 )
 function Get-ShortcutPath([string]$name) { Join-Path $(if ($env:BASALT_TEST_HOME) { $env:BASALT_TEST_HOME } else { [Environment]::GetFolderPath('Desktop') }) "$name.lnk" }
+
+$IconMark = Join-Path $Root 'icons\v1.txt'   # there once the icons are drawn
+function New-Icon([string]$file, [int]$glyph) {   # a rounded tile in the launcher's colours with one symbol from Windows' own icon font
+  Add-Type -AssemblyName System.Drawing
+  $png = @(foreach ($size in 256, 64, 48, 32, 16) {
+    $b = New-Object Drawing.Bitmap $size, $size; $g = [Drawing.Graphics]::FromImage($b)
+    $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
+    $box = New-Object Drawing.RectangleF 0, 0, $size, $size; $d = [single]($size * 0.44); $far = [single]($size - $d - 0.5)
+    $shape = New-Object Drawing.Drawing2D.GraphicsPath
+    $shape.AddArc(0, 0, $d, $d, 180, 90); $shape.AddArc($far, 0, $d, $d, 270, 90); $shape.AddArc($far, $far, $d, $d, 0, 90); $shape.AddArc(0, $far, $d, $d, 90, 90); $shape.CloseFigure()
+    $c1 = [Drawing.Color]::FromArgb($Brand.Rgb[0], $Brand.Rgb[1], $Brand.Rgb[2]); $c2 = [Drawing.Color]::FromArgb($Brand.Rgb2[0], $Brand.Rgb2[1], $Brand.Rgb2[2])
+    $fill = New-Object Drawing.Drawing2D.LinearGradientBrush $box, $c1, $c2, 45
+    $g.FillPath($fill, $shape)
+    $font = New-Object Drawing.Font 'Segoe MDL2 Assets', ([single]($size * 0.54)), ([Drawing.FontStyle]::Regular), ([Drawing.GraphicsUnit]::Pixel)
+    $mid = New-Object Drawing.StringFormat; $mid.Alignment = 'Center'; $mid.LineAlignment = 'Center'
+    $g.DrawString([string][char]$glyph, $font, [Drawing.Brushes]::White, $box, $mid)
+    $m = New-Object IO.MemoryStream; $b.Save($m, [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $b.Dispose()
+    , @($size, $m.ToArray())
+  })
+  $o = New-Object IO.MemoryStream; $w = New-Object IO.BinaryWriter $o
+  $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$png.Count); $at = 6 + 16 * $png.Count
+  foreach ($p in $png) { $w.Write([byte]($p[0] % 256)); $w.Write([byte]($p[0] % 256)); $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]32); $w.Write([uint32]$p[1].Length); $w.Write([uint32]$at); $at += $p[1].Length }
+  foreach ($p in $png) { $w.Write([byte[]]$p[1]) }
+  [IO.File]::WriteAllBytes($file, $o.ToArray())
+}
 
 function Install-Shortcut([switch]$Quiet) {
   # keep a copy of this script next to Basalt, so the shortcut does not depend on where it was downloaded
   $installed = Join-Path $Root 'qwen4-run.ps1'
   if ($PSCommandPath -and ((Resolve-Path $PSCommandPath).Path -ne $installed)) { Copy-Item $PSCommandPath $installed -Force }
   $ws = New-Object -ComObject WScript.Shell
+  New-Item -ItemType Directory -Force (Split-Path $IconMark) | Out-Null
   foreach ($s in $Shortcuts) {
     $sc = $ws.CreateShortcut((Get-ShortcutPath $s.Name))
     $sc.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$installed`"$($s.Extra)"
     $sc.WorkingDirectory = $WorkDir
-    $sc.IconLocation = "$env:SystemRoot\System32\$($s.Icon)"
+    $ico = Join-Path (Split-Path $IconMark) "$($s.Name -replace '[^\w]+', '-').ico"
+    try { New-Icon $ico $s.Glyph; $sc.IconLocation = "$ico,0" } catch { $sc.IconLocation = "$env:SystemRoot\System32\$($s.Icon)" }   # else one of Windows' own
     $sc.Save()
   }
   $old = Get-ShortcutPath 'Claude Code (Basalt)'
   if (Test-Path $old) { Remove-Item $old -Force }
+  Set-Content $IconMark 'drawn'
   if (-not $Quiet) { Say "Desktop shortcuts: $(($Shortcuts | ForEach-Object { $_.Name }) -join ', ')  (they run $installed)" 'Green' }
 }
 
 function Invoke-Setup([switch]$Full) {
   New-Item -ItemType Directory -Force $Root, $WorkDir | Out-Null
-  Say 'Setting up Basalt...' 'Yellow'
+  Say 'Setting up Basalt...' 'Cyan'
   $gpu = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
   if (-not $gpu) { Fail 'No NVIDIA GPU found (nvidia-smi did not answer). Basalt needs an NVIDIA RTX 50-series card with an up-to-date driver (nvidia.com/drivers).' }
   if ($gpu -notmatch ',\s*12\.[01]') { Fail "Basalt only runs on NVIDIA Blackwell cards (RTX 50 series); this PC has: $gpu" }
@@ -1034,7 +1235,7 @@ function Write-Guard {
 
 # --- Commands that don't launch --------------------------------------------------------------------------------------
 if ($Stop) { Stop-Basalt; exit 0 }
-if ($Settings) { Edit-Settings; Say ''; Say 'Saved. The next launch uses these settings.' 'Green'; exit 0 }
+if ($Settings) { Show-Header; Edit-Settings; Say 'Saved. The next launch uses these settings.' 'Green'; exit 0 }
 if ($Status) {
   $s = Load-Settings
   Say "Basalt:     $(if ($s.app) { "$($s.version) in $($s.app)" } else { 'not installed' })"
@@ -1052,13 +1253,14 @@ if ($Update) { Stop-Basalt; Install-Basalt -Force; Install-Python; exit 0 }
 # --- Setup (skipped when everything is in place) ----------------------------------------------------------------------
 $problems = Get-SetupProblems
 if ($Setup -or $problems) {
+  Show-Header
   if ($problems -and -not $Setup) { Say "Setup needed: $($problems -join ', ')" 'DarkGray' }
   Invoke-Setup -Full:$Setup
 } else {
-  Say "Basalt $((Load-Settings).version) is set up. (-Settings changes the defaults; -Setup changes the key or models.)" 'DarkGray'
+  if ($Fancy) { Show-Header } else { Say "Basalt $((Load-Settings).version) is set up. (-Settings changes the defaults; -Setup changes the key or models.)" 'DarkGray' }
   # installs made before a shortcut was added get it now
   $missing = @($Shortcuts | Where-Object { -not (Test-Path (Get-ShortcutPath $_.Name)) } | ForEach-Object { $_.Name })
-  if ($missing -and -not $env:BASALT_DRY_RUN) { Install-Shortcut -Quiet; Say "Added desktop shortcuts: $($missing -join ', ')" 'Green' }
+  if (($missing -or -not (Test-Path $IconMark)) -and -not $env:BASALT_DRY_RUN) { Install-Shortcut -Quiet; if ($missing) { Say "Added desktop shortcuts: $($missing -join ', ')" 'Green' } }
 }
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
@@ -1070,17 +1272,13 @@ elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } else
   $def = [string](Get-Setting 'defHarness'); if ($def -eq 'last') { $def = [string](Load-Settings).lastHarness }
   if (-not (Get-Setting 'askHarness') -and $def -in $harnesses) { $h = [Array]::IndexOf($harnesses, $def) }
   else { while ($true) {
-  $h = Select-Menu 'Which harness?' @(
-    'Claude Code, Qwen checks each command (no prompts for safe work; harmful commands are blocked)',
-    'Claude Code, --dangerously-skip-permissions (never asks; Qwen check still blocks harmful commands)',
-    'Claude Code, asks you before commands (no Qwen check)',
-    'Hermes Agent (Nous Research): Qwen rates risky commands, asks you when unsure (installs the first time)',
-    'Hermes Agent, --yolo (never asks before commands; Hermes still refuses its hard-blocked list)',
-    'OpenCode: asks you before commands and file changes (installs the first time)',
-    'OpenCode, never asks (OpenCode''s own default: runs commands and edits files freely)',
-    'OpenCode web page: in your browser, here and on your other devices through Tailscale',
-    "Basalt web chat (Basalt's own chat page, in your browser)",
-    'Settings (defaults for the AI, the harness and the runner)') ([Math]::Max(0, [Array]::IndexOf($harnesses, $def)))
+  $new = '  (installs the first time)'
+  $h = Select-Menu 'What do you want to open?' @('Qwen checks each command', 'Never asks', 'Asks you first', 'Asks when unsure', 'Never asks', 'Asks you first', 'Never asks', 'Web page', 'Web chat', 'Settings') `
+    ([Math]::Max(0, [Array]::IndexOf($harnesses, $def))) -Notes @('no prompts for safe work; harmful commands are blocked', 'Qwen still blocks harmful commands', 'before commands and file changes',
+      'Qwen rates each risky command', 'Hermes still refuses its own list of dangerous commands',
+      'before commands and file changes', 'runs commands and edits files freely', 'in your browser, here and on your other devices (Tailscale)',
+      "Basalt's own chat page, in your browser", 'defaults for the model, the web page and the rest') `
+    -Heads @{ 0 = 'Claude Code'; 3 = "Hermes Agent$(if (-not (Find-Hermes)) { $new })"; 5 = "OpenCode$(if (-not (Find-OpenCode)) { $new })"; 8 = 'Just chat'; 9 = '' } -Leave 'quit'
   if ($h -ne $harnesses.Count) { break }
   Edit-Settings
   } }
@@ -1088,6 +1286,8 @@ elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } else
   $Harness = $harnesses[$h]
 }
 Save-Setting lastHarness $Harness
+Show-Row 'Open' @{ guard = 'Claude Code'; skip = 'Claude Code'; manual = 'Claude Code'; hermes = 'Hermes Agent'; 'hermes-yolo' = 'Hermes Agent'; opencode = 'OpenCode'; 'opencode-yolo' = 'OpenCode'; 'opencode-web' = 'OpenCode web page'; web = 'Web chat' }[$Harness] `
+  @{ guard = 'Qwen checks each command'; skip = 'never asks'; manual = 'asks you first'; hermes = 'asks when unsure'; 'hermes-yolo' = 'never asks'; opencode = 'asks you first'; 'opencode-yolo' = 'never asks' }[$Harness]
 if (-not $env:BASALT_WORKDIR) { $WorkDir = if (Get-Setting 'workDir') { Get-Setting 'workDir' } else { Join-Path $HOME 'Documents\Claude-work' } }
 $newPort = [int](Get-Setting 'port')
 if ($newPort -ne $Port -and (Test-Path $RunF)) { Stop-Basalt }   # the running one listens on the old port
@@ -1102,30 +1302,32 @@ if (-not $packs) {
         "Basalt can't load LM Studio's .gguf files. Run this script with -Setup to download one.")
 }
 $s = Load-Settings
-$labels = @(); $def = 0
+$labels = @(); $notes = @(); $def = 0
 for ($i = 0; $i -lt $packs.Count; $i++) {
   $p = $packs[$i]
   $rel = $p.FullName.Substring((Get-LMStudioFolder).Length).TrimStart('\')
-  $label = "{0}  ({1:N1} GB, {2})" -f $p.BaseName, ($p.Length / 1GB), (Split-Path $rel)
-  if ($s.lastModel -eq $p.FullName) { $label += "  $G_DOT last used" }
+  $label = $p.BaseName; $note = "{0:N1} GB  {1}" -f ($p.Length / 1e9), (Split-Path (Split-Path $rel))
+  if ($s.lastModel -eq $p.FullName) { $note += "  last used" }
   if ($(if ((Get-Setting 'defModel') -eq 'last') { $s.lastModel } else { Get-Setting 'defModel' }) -eq $p.FullName) { $def = $i }
-  $labels += $label
+  $labels += $label; $notes += $note
 }
-$pick = if ($packs.Count -eq 1) { 0 } elseif (-not (Get-Setting 'askModel')) { $def } else { Select-Menu 'Which model?' $labels $def }   # only one: nothing to ask
+$pick = if ($packs.Count -eq 1) { 0 } elseif (-not (Get-Setting 'askModel')) { $def } else { Select-Menu 'Which model?' $labels $def -Notes $notes }   # only one: nothing to ask
 if ($pick -lt 0) { Say 'Cancelled.'; exit 0 }
 $Pack = $packs[$pick].FullName
 Save-Setting lastModel $Pack
+Show-Row 'Model' ([IO.Path]::GetFileNameWithoutExtension($Pack)) ('{0:N1} GB' -f ((Get-Item -LiteralPath $Pack).Length / 1e9))
 
 $ctxChoices = @(Get-ContextChoices ([IO.Path]::GetFileName($Pack)))
 if ($ctxChoices.Count -gt 1) {
   $want = Get-Setting 'defContext'; if ($want -eq 'last') { $want = if ($s.lastContext) { $s.lastContext } else { 262144 } }
   $ctxDef = [Math]::Max(0, [Array]::IndexOf($ctxChoices, [int]$want))
-  $ctxLabels = @{ 262144 = '256K - recommended'; 524288 = '512K - long sessions, more RAM'; 1048576 = '1M   - the most, slowest to load' }
-  $c = if (Get-Setting 'askContext') { Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) $ctxDef } else { $ctxDef }
+  $ctxLabels = @{ 262144 = 'recommended'; 524288 = 'long sessions, more RAM'; 1048576 = 'the most, slowest to load' }
+  $c = if (Get-Setting 'askContext') { Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { if ($_ -ge 1MB) { '1M' } else { "$($_ / 1024)K" } }) $ctxDef -Notes @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) } else { $ctxDef }
   if ($c -lt 0) { Say 'Cancelled.'; exit 0 }
   $Ctx = $ctxChoices[$c]
 } else { $Ctx = $ctxChoices[0] }
 Save-Setting lastContext $Ctx
+Show-Row 'Context' $(if ($Ctx -ge 1MB) { "$($Ctx / 1MB)M" } else { "$($Ctx / 1024)K" })
 
 # --- Start Basalt (or reuse it if it already serves this model) --------------------------------------------------------
 $s = Load-Settings
@@ -1154,7 +1356,7 @@ $extra = [string](Get-Setting 'serverArgs')
 $reuse = $health -and $running -and $sameCfg -and [string]$running.extra -eq $extra -and (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
 
 if ($reuse) {
-  Say ''; Say "Basalt is already serving $([IO.Path]::GetFileName($Pack)); using it." 'Green'
+  if ($Fancy) { Show-Row 'Ready' 'it was already running' } else { Say ''; Say "Basalt is already serving $([IO.Path]::GetFileName($Pack)); using it." 'Green' }
 } else {
   if ($health -or $running) { Say ''; Say 'Restarting Basalt with the new settings...'; Stop-Basalt; Start-Sleep 2 }
   if ($env:BASALT_TEST_CONFIG_ONLY) { [IO.File]::WriteAllText($ConfigF, $cfgText); Say 'TEST: wrote the config, not starting Basalt'; exit 0 }
@@ -1164,13 +1366,14 @@ if ($reuse) {
 
   $env:PATH = (Find-CudaBin) + ';' + $env:PATH
   $exe = Join-Path $s.app 'bin\basalt.exe'
-  Say ''; Say "Loading $([IO.Path]::GetFileName($Pack)) with $($Ctx / 1024)K context (the first load can take a few minutes)..." 'Cyan'
+  if (-not $Fancy) { Say ''; Say "Loading $([IO.Path]::GetFileName($Pack)) with $($Ctx / 1024)K context (the first load can take a few minutes)..." 'Cyan' }
   $proc = Start-Process -FilePath $exe -ArgumentList "serve --config `"$ConfigF`" --api-key-file `"$KeyFile`" $extra".Trim() `
             -WorkingDirectory $s.app -WindowStyle Hidden -RedirectStandardOutput $LogF -RedirectStandardError $ErrF -PassThru
   @{ pid = $proc.Id; model = $Pack; context = $Ctx; host = $wantHost; vision = $Vision; extra = $extra } | ConvertTo-Json | Set-Content -Encoding utf8 $RunF
 
   $t0 = Get-Date
   while ($true) {
+    if ($Fancy) { Show-Loading ([int]((Get-Date) - $t0).TotalSeconds) }
     Start-Sleep 1
     $secs = [int]((Get-Date) - $t0).TotalSeconds
     if ($proc.HasExited) {
@@ -1182,8 +1385,8 @@ if ($reuse) {
       Fail "Full logs: $LogF and $ErrF"
     }
     $h = Test-Server
-    if ($h -and $h.loaded) { Write-Host ("`r  ready after {0}s            " -f $secs) -ForegroundColor Green; break }
-    Write-Host ("`r  loading... {0}s" -f $secs) -NoNewline
+    if ($h -and $h.loaded) { Complete-Loading $secs; break }
+    Show-Loading $secs
     if ($secs -gt 1800) { Fail "Basalt did not finish loading in 30 minutes. Logs: $LogF" }
   }
 }
@@ -1192,19 +1395,16 @@ if ($reuse) {
 if ($Harness -eq 'web') {
   $url = "http://127.0.0.1:$Port/"
   try { Set-Clipboard -Value $Key; $copied = $true } catch { $copied = $false }
-  Say ''; Say "Opening Basalt's chat page: $url" 'Cyan'
-  if ($copied) { Say '  The API key is on your clipboard: paste it (Ctrl+V) when the page asks for it.' 'Yellow' }
-  else         { Say "  When the page asks for the API key, paste the one in $KeyFile." 'Yellow' }
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would open $url on $Pack (ctx $Ctx)" } else { Start-Process $url }
+  Show-Panel 'The chat is open in your browser' @(@('Address', $url), @('API key', $(if ($copied) { 'on your clipboard: paste it (Ctrl+V) when the page asks for it' } else { "in $KeyFile" }))) 'Paste the key into the page, not here. You can close this window: the model keeps running.'
   # Wait for one deliberate key, so a stray Enter (or a key pasted here instead of into the page) can't stop the server
   Say ''
-  Say 'Basalt keeps running while you chat. Paste the key into the browser page, not here.' 'Green'
-  Say 'When you are done: press S here to stop Basalt, or just close this window to leave it running.' 'Gray'
+  Show-Keys @(, @('S', 'stop the model and free the GPU'))
   while ($true) {
     if ($script:TestQueue.Count) { $k = [string]$script:TestQueue.Dequeue() }
     elseif ($env:BASALT_TEST_INPUT -or [Console]::IsInputRedirected) { exit 0 }   # test keys used up, or no keyboard
     else { $k = [string][Console]::ReadKey($true).KeyChar }
-    if ($k -match '^[sS]$') { Stop-Basalt; break }
+    if ($k -match '^[sS]$') { Show-Cursor $true; Stop-Basalt; break }
   }
   exit 0
 }
@@ -1222,7 +1422,7 @@ if ($Harness -like 'hermes*') {
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start hermes $((@($hargs) -replace [regex]::Escape($Key), '<key>') -join ' ') on $Pack (ctx $Ctx)"; exit 0 }
   New-Item -ItemType Directory -Force $WorkDir | Out-Null
   Set-Location $WorkDir
-  Say ''; Say "Starting Hermes Agent in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+  Say ''; Say "Starting Hermes Agent in $WorkDir" 'Cyan'
   if ($Harness -eq 'hermes-yolo') { Say 'Approval prompts are OFF (--yolo): Hermes runs commands without asking.' 'Yellow' }
   else { Say 'Hermes asks Qwen how risky each command is: low-risk ones run, dangerous ones are refused, unclear ones ask you.' 'Green' }
   Say ''
@@ -1245,7 +1445,7 @@ if ($Harness -eq 'opencode-web') {
   $env:QWEN4_RUNNER_API_KEY = $Key                      # read by OpenCode through {env:...}
   $env:OPENCODE_PASSWORD = Get-WebPassword   # both only live as long as this window
   $webLog = Join-Path $Root 'opencode-web.log'
-  Say ''; Say "Starting the OpenCode web page in $WorkDir..." 'Cyan'
+  if (-not $Fancy) { Say ''; Say "Starting the OpenCode web page in $WorkDir..." 'Cyan' }
   $webProc = $null; $share = $null
   try {
     # -NoNewWindow: closing this window ends the page too, so it never stays open unnoticed
@@ -1267,17 +1467,15 @@ if ($Harness -eq 'opencode-web') {
     if (-not $link) { Fail "OpenCode gave no sign-in link. Log: $webLog" }
     if (-not $env:BASALT_TEST_NO_BROWSER) { Start-Process $link }
 
-    Say ''
-    Say "On this PC:            $local  (opening in your browser)" 'Green'
-    if ($share) {
-      Say "On your other devices: run opencode-remote.sh. It finds this PC, asks for the page's password once and opens the browser." 'Green'
-      Say '                       For a phone or tablet, press L here: it shows a link that signs in one device.' 'Green'
-    }
-    Say 'The password is in Settings > OpenCode web page.' 'Gray'
-    if ($webAsk) { Say 'OpenCode asks on the page before it runs a command or changes a file.' 'Gray' }
+    $rows = @(, @('This PC', $local))
+    if ($share) { $rows += , @('Other computers', 'run opencode-remote.sh there; it asks for the password once'); $rows += , @('Phone or tablet', 'press L here for a sign-in link') }
+    $rows += , @('Password', 'in Settings, under OpenCode web page')
+    $rows += , @('Works in', $WorkDir)
+    Show-Panel 'OpenCode is open in your browser' $rows 'Keep this window open and the PC awake: closing it stops the page.'
+    if ($webAsk) { Say 'OpenCode asks on the page before it runs a command or changes a file.' }
     else { Say 'Approval prompts are OFF: OpenCode runs commands and edits files on this PC without asking.' 'Yellow' }
     Say ''
-    Say 'Keep this window open. Press L for a sign-in link, S to stop the page; closing the window stops it too. The PC has to stay awake.' 'Gray'
+    Show-Keys @(@('L', 'sign-in link'), @('S', 'stop'))
     while ($true) {
       if ($webProc.HasExited) { Say 'The OpenCode web page stopped by itself. Its last lines:' 'Red'; Get-Content $webLog, "$webLog.err" -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }; break }
       if ($share -and $share.Proc.HasExited) { Say 'Tailscale stopped passing the page on; it still works on this PC. Start this again to share it.' 'Yellow'; $share = $null }
@@ -1288,7 +1486,8 @@ if ($Harness -eq 'opencode-web') {
       if ($k -eq 's') { break }
       if ($k -eq 'l') {
         $link = & $newLink $(if ($share) { "http://$($share.Ip):$webPort" } else { $local })
-        Say "Sign-in link (one device, within five minutes):  $link" 'Cyan'
+        Say 'Sign-in link for one device, for the next five minutes:' 'Cyan'
+        Say "  $link"
       }
       Start-Sleep -Milliseconds 300
     }
@@ -1315,7 +1514,7 @@ if ($Harness -like 'opencode*') {
   $ocArgs = if ($ClaudeArgs.Count -and "$($ClaudeArgs[0])" -notmatch '^-') { @($ClaudeArgs[0]) + $flags + @($ClaudeArgs | Select-Object -Skip 1) } else { $flags + $ClaudeArgs }
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start opencode $($ocArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
   Set-Location $WorkDir
-  Say ''; Say "Starting OpenCode in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+  Say ''; Say "Starting OpenCode in $WorkDir" 'Cyan'
   if ($Harness -eq 'opencode-yolo') { Say 'Approval prompts are OFF: OpenCode runs commands and edits files without asking.' 'Yellow' }
   else { Say 'OpenCode asks you before it runs a command or changes a file.' 'Green' }
   Say ''
@@ -1349,7 +1548,7 @@ if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start claude $($ClaudeArgs -join 
 
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 Set-Location $WorkDir
-Say ''; Say "Starting Claude Code in $WorkDir on $([IO.Path]::GetFileNameWithoutExtension($Pack))..." 'Cyan'
+Say ''; Say "Starting Claude Code in $WorkDir" 'Cyan'
 if ($Harness -eq 'guard') {
   Write-Guard; $env:BASALT_WORKDIR = $WorkDir
   Say "Qwen checks every command and every file change outside this folder. Its decisions are logged in $GuardLog" 'Green'

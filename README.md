@@ -48,7 +48,7 @@ shortcuts:
 - **Basalt Chat** opens the web chat directly.
 - **Basalt Settings** changes the defaults.
 
-If you installed before a shortcut existed, the next launch adds the missing ones.
+If you installed before a shortcut existed, the next launch adds the missing ones. It also gives the shortcuts their own icons.
 
 If you downloaded the file from the browser instead, run `Unblock-File .\qwen4-run.ps1` once before starting it.
 
