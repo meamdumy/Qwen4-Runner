@@ -119,7 +119,7 @@ Basalt restarts by itself when it has to.
 
 | Group | What you can change |
 |---|---|
-| AI model | model, context size, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
+| AI model | model, context size, auto-compact, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
 | Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
 | OpenCode web page | password, whether to ask before commands, cloud models, Tailscale, port |
 | Runner | port, network access, unload when idle, models folder, extra Basalt options |
@@ -135,6 +135,9 @@ One entry puts everything back to the defaults. The API key and downloads are un
 - **Context sizes go from 64K to 1M tokens, but your card may hold less.** After the model loads, the script asks Basalt how
   many tokens really fit, shows that as **Limit**, and gives OpenCode, Claude Code and Hermes the real number, so they
   shorten a long chat before Basalt refuses it. The next time, the menu shows it beside the sizes that don't fit.
+- **Long chats are summed up by themselves (auto-compact)** when the context is 95% full, in Claude Code, OpenCode, its web page and
+  Hermes. Change the percentage or turn it off in Settings > AI model. If chats fail to compact, or you open big files with a small
+  context, try 80%: the summary has to fit into what is left. Basalt's own web chat doesn't have it.
 - Basalt serves one request at a time. If something else is using it, other requests wait their turn.
 - **With the recommended model and 32 GB of RAM, use 64K or 256K rather than 128K.** At 128K, Basalt ran out of memory on a
   28,000-token document in both of our tries. It did not at 64K, 256K, 512K or 1M.

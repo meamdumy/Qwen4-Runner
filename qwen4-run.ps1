@@ -421,6 +421,10 @@ $SettingDefs = @(
   @{ Group = 'ai'; Key = 'defContext'; Label = 'Context size'; Type = 'choice'; Default = 'last'
      Values = @('last', 65536, 131072, 262144, 524288, 1048576); Names = @('same as last time', '64K', '128K', '256K', '512K', '1M') }
   @{ Group = 'ai'; Key = 'askContext'; Label = 'Ask how much context at start'; Type = 'yesno'; Default = $true }
+  @{ Group = 'ai'; Key = 'autoCompact'; Label = 'Auto-compact long chats'; Type = 'yesno'; Default = $true
+     Help = 'Sums up a long chat by itself before the context is full, so it can go on. For Claude Code, OpenCode (its web page too) and Hermes.' }
+  @{ Group = 'ai'; Key = 'compactAt'; Label = 'Compact when this full (%)'; Type = 'number'; Default = 95; Min = 30; Max = 98; Whole = $true
+     Help = 'Lower = sooner, which leaves more room for the summary and for big files.' }
   @{ Group = 'ai'; Key = 'thinking'; Label = 'Thinking effort'; Type = 'choice'; Default = $null
      Values = @($null, 'none', 'low', 'medium', 'high', 'xhigh', 'max'); Names = @('model default', 'none (fastest)', 'low', 'medium', 'high', 'xhigh', 'max')
      Help = 'For Claude Code, OpenCode and the web chat. Hermes has its own setting (agent.reasoning_effort in its config).' }
@@ -519,7 +523,7 @@ function Edit-Settings {
   $at = 0
   while ($true) {
     $keys = @($SettingGroups.Keys)
-    $what = @($keys | ForEach-Object { @{ ai = 'model, context size, thinking, temperature'; basalt = 'GPU memory, layers in RAM, chat memory format'; harness = 'which one opens, work folder, extra options'
+    $what = @($keys | ForEach-Object { @{ ai = 'model, context size, auto-compact, thinking'; basalt = 'GPU memory, layers in RAM, chat memory format'; harness = 'which one opens, work folder, extra options'
         web = 'password, permissions, Tailscale'; runner = 'port, other devices, models folder' }[$_] })
     $i = Select-Menu 'Settings' (@($SettingGroups.Values) + @('Reset everything', 'Done')) $at -Notes ($what + @('back to the defaults; your API key and models stay', '')) -Heads @{ $keys.Count = '' } -Leave 'back'
     if ($i -lt 0 -or $i -eq $keys.Count + 1) { return }
@@ -661,15 +665,20 @@ function Set-HermesModel([string]$hermes, [int]$ctx) {
   # ours too when only the port is different (changed in Settings), or when Muse-Glimmer-Runner pointed it at itself
   $mine = $prov -match 'custom' -and ($same -or ($base -match '^http://127\.0\.0\.1:\d+/v1$' -and "$(& $get 'model.key_env')".Trim() -in 'QWEN4_RUNNER_API_KEY', 'MUSE_GLIMMER_RUNNER_API_KEY'))
   if (-not $mine -and $prov -and $prov -notmatch 'not set|^auto$') { return $false }
-  if ($mine -and $same -and [int](Load-Settings).hermesContext -eq $ctx) { return $true }
+  $at = Get-CompactAt $ctx; $compact = "$at of $ctx"; $s = Load-Settings
+  if ($mine -and $same -and [int]$s.hermesContext -eq $ctx -and $s.hermesCompact -eq $compact) { return $true }
   Say 'Pointing Hermes Agent at Basalt...' 'Cyan'
   # key_env: Hermes reads the key from this variable, which is set only while it runs, so the key is not copied anywhere
-  foreach ($kv in @(@('model.provider', 'custom'), @('model.base_url', $url), @('model.default', $Alias),
-                    @('model.key_env', 'QWEN4_RUNNER_API_KEY'), @('model.context_length', [string]$ctx))) {
-    & $hermes config set $kv[0] $kv[1] | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "Could not set $($kv[0]) in Hermes's config. Run:  hermes config set $($kv[0]) $($kv[1])" }
+  $set = [ordered]@{ 'model.provider' = 'custom'; 'model.base_url' = $url; 'model.default' = $Alias; 'model.key_env' = 'QWEN4_RUNNER_API_KEY'; 'model.context_length' = [string]$ctx }
+  if ($at) {   # both: under 512K Hermes raises a share below 75% to 75%, but it always keeps to the number of tokens
+    $set['compression.enabled'] = 'true'; $set['compression.threshold_tokens'] = [string]$at
+    $set['compression.threshold'] = ([int](Get-Setting 'compactAt') / 100).ToString([Globalization.CultureInfo]::InvariantCulture)
+  } else { $set['compression.enabled'] = 'false' }
+  foreach ($k in $set.Keys) {
+    & $hermes config set $k $set[$k] | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "Could not set $k in Hermes's config. Run:  hermes config set $k $($set[$k])" }
   }
-  Save-Setting hermesContext $ctx
+  Save-Setting hermesContext $ctx; Save-Setting hermesCompact $compact
   return $true
 }
 
@@ -720,6 +729,12 @@ function Install-OpenCode {
   return $o
 }
 
+# How many tokens a chat may have before the program sums it up (Settings > AI model); 0 = never by itself
+function Get-CompactAt([int]$ctx) {
+  if (-not (Get-Setting 'autoCompact')) { return 0 }
+  return [int][Math]::Floor($ctx * [int](Get-Setting 'compactAt') / 100)
+}
+
 # Points OpenCode at Basalt with a project config in the work folder (.opencode\opencode.jsonc), which OpenCode reads on
 # top of your own global config there and nowhere else. The key comes from a variable set only while OpenCode runs.
 # OpenCode 2 and OpenCode 1 use different config keys; the installed version decides which are written.
@@ -739,6 +754,7 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
     $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
       provider = [ordered]@{ basalt = [ordered]@{ npm = '@ai-sdk/openai-compatible'; name = 'Basalt (local)'
         options = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
+      compaction = $(if ($at = Get-CompactAt $ctx) { [ordered]@{ auto = $true; reserved = $ctx - $at } } else { [ordered]@{ auto = $false } })
       permission = [ordered]@{ bash = $(if ($ask) { 'ask' } else { 'allow' }); edit = $(if ($ask) { 'ask' } else { 'allow' }) } }
   } else {
     $rules = @(if ($ask) { @([ordered]@{ action = 'shell'; resource = '*'; effect = 'ask' }, [ordered]@{ action = 'edit'; resource = '*'; effect = 'ask' }) }
@@ -747,6 +763,8 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
       providers = [ordered]@{ basalt = [ordered]@{ name = 'Basalt (local)'; env = @('QWEN4_RUNNER_API_KEY')
         package = '@opencode/ai/providers/openai-compatible'
         settings = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
+      # buffer: the room it keeps free, in tokens: exact on a small context too
+      compaction = $(if ($at = Get-CompactAt $ctx) { [ordered]@{ auto = $true; buffer = $ctx - $at } } else { [ordered]@{ auto = $false } })
       permissions = $rules }
     # ordered, the last match counts: no provider but this PC's own model
     if ($localOnly) { $cfg.policies = @([ordered]@{ action = 'provider.use'; resource = '*'; effect = 'deny' }, [ordered]@{ action = 'provider.use'; resource = 'basalt'; effect = 'allow' }) }
@@ -1407,7 +1425,7 @@ $wantHost = if ($s.network) { '0.0.0.0' } else { '127.0.0.1' }
 $running = if (Test-Path $RunF) { Get-Content $RunF -Raw | ConvertFrom-Json } else { $null }
 $health = Test-Server
 $Vision = (Get-Setting 'vision') -and [IO.Path]::GetFileName($Pack) -match 'Qwen4|Qwen3\.6|Qwen3\.8|Flash-Next|Gemma-4-(26B|31B)'   # packs with an image reader inside
-$entry = [ordered]@{ model = $Pack; alias = $Alias; gpu = 0; 'max-context' = $Ctx }
+$entry = [ordered]@{ model = $Pack; alias = $Alias; gpu = 0; 'max-context' = $Ctx; 'fit-max-tokens' = $true }   # fit: near the end of the context a reply gets shorter, instead of being refused
 (Get-PackFlags ([IO.Path]::GetFileName($Pack)) $Pack).GetEnumerator() | ForEach-Object { $entry[$_.Key] = $_.Value }
 if ((Get-Setting 'kv') -ne 'auto') { $entry['kv'] = Get-Setting 'kv' }
 switch (Get-Setting 'drafter') {
@@ -1612,16 +1630,21 @@ if ($Harness -like 'opencode*') {
 # --- Claude Code on Basalt ---------------------------------------------------------------------------------------------
 # Drop variables that would send this Claude Code to Anthropic or to the desktop app instead of Basalt.
 $drop = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE)' } | ForEach-Object Name)
-foreach ($n in $drop) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
+foreach ($n in $drop + 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE') { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
 $env:CLAUDE_CONFIG_DIR = Join-Path $HOME '.claude-basalt'     # its own settings, so your normal Claude Code is untouched
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$Port"
 $env:ANTHROPIC_AUTH_TOKEN = $Key
 foreach ($v in 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL') {
   Set-Item "Env:$v" $Alias
 }
-$env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string][int]($Ctx * 0.92)
 # from 256K up, no output cap unless you set one: a reply can use whatever context is left
-$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$(if ($MaxOut) { $MaxOut } else { $Ctx })
+$out = if ($MaxOut) { $MaxOut } else { $Ctx }
+$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$out
+# Claude Code compacts when only its reply (it counts at most 20,000 tokens) and 3,000 more would still fit into the context it was
+# told. Measured with 2.1.345; its own percentage (CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) does nothing for a model it doesn't know.
+$at = Get-CompactAt $Ctx
+if ($at) { $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string]($at + [Math]::Min($out, 20000) + 3000) }
+else { $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string][int]($Ctx * 0.92); $env:DISABLE_AUTO_COMPACT = '1' }
 $env:BASALT_PORT = [string]$Port   # for the Qwen check
 $ClaudeArgs = @(Split-Options (Get-Setting 'claudeArgs')) + $ClaudeArgs
 # Claude Code asks for a thinking level itself (high), so the setting has to go through it
