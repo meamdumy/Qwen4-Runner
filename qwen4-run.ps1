@@ -27,6 +27,7 @@
 #                            installs it the first time
 #   qwen4-run.ps1 -OpenCode -SkipPermissions   OpenCode that never asks (its own default)
 #   qwen4-run.ps1 -OpenCodeWeb   OpenCode as a web page, on this PC and on your other devices through Tailscale
+#   qwen4-run.ps1 -OpenCodeWeb -SkipPermissions   the same page, always allowing commands and file changes
 # Anything else is passed to claude (or hermes chat, or opencode), e.g.  qwen4-run.ps1 --continue
 # The options are read by hand, not with param(): PowerShell would take short flags meant for claude, hermes or opencode
 # as its own (-p as -PipelineVariable) or as the start of one of these names (-c as -Claude, -m as -Manual).
@@ -292,7 +293,7 @@ function Select-Menu([string]$title, [string[]]$items, [int]$default = 0, [strin
       $body = @(); $at = 0
       for ($i = 0; $i -lt $n; $i++) {
         if ($Heads.ContainsKey($i)) { if ($airy -and $i) { $body += '' }; if ($Heads[$i]) { $body += "    $(Paint $Heads[$i] 'accent')" } }
-        $num = if ($n -gt 10) { '' } elseif ($i -lt 9) { "$($i + 1)  " } else { '0  ' }
+        $num = if ($n -gt 11) { '' } elseif ($i -lt 9) { "$($i + 1)  " } elseif ($i -eq 9) { '0  ' } else { '   ' }
         $t = (Limit $items[$i] $textW).PadRight($textW); $note = if ($Notes[$i] -and $noteW -ge 8) { Limit $Notes[$i] $noteW } else { '' }
         if ($i -eq $sel) { $at = $body.Count; $body += "  $(Paint "$G_SEL $num$t   $note".PadRight($w) 'bar')" }
         else { $body += "    $(Paint $num 'dim')$t   $(if ($null -ne $Plain -and -not $Plain[$i]) { $note } else { Paint $note 'dim' })" }
@@ -305,7 +306,7 @@ function Select-Menu([string]$title, [string[]]$items, [int]$default = 0, [strin
       $room = [Math]::Max(1, $room); $from = [Math]::Max(0, [Math]::Min($at - [int]($room / 2), $body.Count - $room))
       $more = "     $G_MORE $($body.Count - $room) more"; $body = $body[$from..($from + $room - 1)]
     }
-    $foot += "    $(Paint "$G_UP$G_DN move   $(if ($n -le 10) { "1-$(if ($n -eq 10) { '0' } else { $n }) jump   " })Enter choose   Esc $Leave$more" 'dim')"
+    $foot += "    $(Paint "$G_UP$G_DN move   $(if ($n -le 11) { "1-$(if ($n -ge 10) { '0' } else { $n }) jump   " })Enter choose   Esc $Leave$more" 'dim')"
     $top + $body + $foot
   }
   $erase = { if ($drawn) { "`r$(if ($drawn -gt 1) { "$E[$($drawn - 1)A" })$E[J" } else { '' } }
@@ -438,8 +439,8 @@ $SettingDefs = @(
      Help = 'If Basalt will not start after a change here, set it back to the first choice.' }
 
   @{ Group = 'harness'; Key = 'defHarness'; Label = 'Harness'; Type = 'choice'; Default = 'last'
-     Values = @('last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'web')
-     Names = @('same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'OpenCode, asks you', 'OpenCode, never asks', 'OpenCode web page', 'web chat') }
+     Values = @('last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'web')
+     Names = @('same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'OpenCode, asks you', 'OpenCode, never asks', 'OpenCode web page', 'OpenCode web page, always allow', 'web chat') }
   @{ Group = 'harness'; Key = 'askHarness'; Label = 'Ask which harness at start'; Type = 'yesno'; Default = $true; Help = 'The "Basalt" shortcut only; the others always open their own harness.' }
   @{ Group = 'harness'; Key = 'workDir'; Label = 'Work folder'; Type = 'folder'; Default = $null; Blank = 'Documents\Claude-work' }
   @{ Group = 'harness'; Key = 'claudeArgs'; Label = 'Extra Claude Code options'; Type = 'text'; Default = $null; Blank = 'none'; Help = 'Added to every launch, for example: --verbose' }
@@ -450,7 +451,7 @@ $SettingDefs = @(
 
   @{ Group = 'web'; Key = 'webPassword'; Label = 'Password'; Type = 'text'; Default = $null; Blank = 'made at the first start'
      Help = 'The user name is always "opencode". Whoever has this password and can reach the page can run commands on this PC.' }
-  @{ Group = 'web'; Key = 'webAsk'; Label = 'Ask before commands and changes'; Type = 'yesno'; Default = $true; Help = 'The questions appear on the page.' }
+  @{ Group = 'web'; Key = 'webAsk'; Label = 'Ask before commands and changes'; Type = 'yesno'; Default = $true; Help = 'The questions appear on the page. The mode "Web page, always allow" never asks, whatever you pick here.' }
   @{ Group = 'web'; Key = 'webLocalOnly'; Label = 'Only the model on this PC'; Type = 'yesno'; Default = $true; Help = 'No = the page also offers OpenCode''s own cloud models. What you write to those leaves this PC.' }
   @{ Group = 'web'; Key = 'webTailscale'; Label = 'Open it to my Tailscale devices'; Type = 'yesno'; Default = $true; Help = 'Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.' }
   @{ Group = 'web'; Key = 'webPort'; Label = 'Port of the page'; Type = 'number'; Default = 4096; Min = 1024; Max = 65535; Whole = $true; Help = 'Change it only if another program already uses 4096.' }
@@ -740,8 +741,8 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
         options = [ordered]@{ baseURL = $url; apiKey = '{env:QWEN4_RUNNER_API_KEY}' }; models = [ordered]@{ $Alias = $model } } }
       permission = [ordered]@{ bash = $(if ($ask) { 'ask' } else { 'allow' }); edit = $(if ($ask) { 'ask' } else { 'allow' }) } }
   } else {
-    $rules = if ($ask) { @([ordered]@{ action = 'shell'; resource = '*'; effect = 'ask' }, [ordered]@{ action = 'edit'; resource = '*'; effect = 'ask' }) }
-             else      { @([ordered]@{ action = '*'; resource = '*'; effect = 'allow' }) }
+    $rules = @(if ($ask) { @([ordered]@{ action = 'shell'; resource = '*'; effect = 'ask' }, [ordered]@{ action = 'edit'; resource = '*'; effect = 'ask' }) }
+             else      { @([ordered]@{ action = '*'; resource = '*'; effect = 'allow' }) })   # @( ) around it all: PowerShell would write a single rule without its list, and OpenCode skips that
     $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
       providers = [ordered]@{ basalt = [ordered]@{ name = 'Basalt (local)'; env = @('QWEN4_RUNNER_API_KEY')
         package = '@opencode/ai/providers/openai-compatible'
@@ -1332,20 +1333,20 @@ if ($Setup -or $problems) {
 
 # --- Pick the harness: Claude Code, or Basalt's own chat page ----------------------------------------------------------
 if ($Hermes) { $Harness = if ($SkipPermissions) { 'hermes-yolo' } else { 'hermes' } }
-elseif ($OpenCodeWeb) { $Harness = 'opencode-web' }
+elseif ($OpenCodeWeb) { $Harness = if ($SkipPermissions) { 'opencode-web-yolo' } else { 'opencode-web' } }
 elseif ($OpenCode) { $Harness = if ($SkipPermissions) { 'opencode-yolo' } else { 'opencode' } }
 elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } elseif ($SkipPermissions) { $Harness = 'skip' } elseif ($Claude -or $ClaudeArgs) { $Harness = 'guard' } else {
-  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'web')
+  $harnesses = @('guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'web')
   $def = [string](Get-Setting 'defHarness'); if ($def -eq 'last') { $def = [string](Load-Settings).lastHarness }
   if (-not (Get-Setting 'askHarness') -and $def -in $harnesses) { $h = [Array]::IndexOf($harnesses, $def) }
   else { while ($true) {
   $new = '  (installs the first time)'
-  $h = Select-Menu 'What do you want to open?' @('Qwen checks each command', 'Never asks', 'Asks you first', 'Asks when unsure', 'Never asks', 'Asks you first', 'Never asks', 'Web page', 'Web chat', 'Settings') `
+  $h = Select-Menu 'What do you want to open?' @('Qwen checks each command', 'Never asks', 'Asks you first', 'Asks when unsure', 'Never asks', 'Asks you first', 'Never asks', 'Web page', 'Web page, always allow', 'Web chat', 'Settings') `
     ([Math]::Max(0, [Array]::IndexOf($harnesses, $def))) -Notes @('no prompts for safe work; harmful commands are blocked', 'Qwen still blocks harmful commands', 'before commands and file changes',
       'Qwen rates each risky command', 'Hermes still refuses its own list of dangerous commands',
-      'before commands and file changes', 'runs commands and edits files freely', 'in your browser, here and on your other devices (Tailscale)',
+      'before commands and file changes', 'runs commands and edits files freely', "$(if (Get-Setting 'webAsk') { 'asks you first' } else { 'never asks (your setting)' }); here and on your other devices", 'the same page, but runs commands and edits files freely',
       "Basalt's own chat page, in your browser", 'defaults for the model, the web page and the rest') `
-    -Heads @{ 0 = 'Claude Code'; 3 = "Hermes Agent$(if (-not (Find-Hermes)) { $new })"; 5 = "OpenCode$(if (-not (Find-OpenCode)) { $new })"; 8 = 'Just chat'; 9 = '' } -Leave 'quit'
+    -Heads @{ 0 = 'Claude Code'; 3 = "Hermes Agent$(if (-not (Find-Hermes)) { $new })"; 5 = "OpenCode$(if (-not (Find-OpenCode)) { $new })"; 9 = 'Just chat'; 10 = '' } -Leave 'quit'
   if ($h -ne $harnesses.Count) { break }
   Edit-Settings
   } }
@@ -1353,8 +1354,8 @@ elseif ($Web) { $Harness = 'web' } elseif ($Manual) { $Harness = 'manual' } else
   $Harness = $harnesses[$h]
 }
 Save-Setting lastHarness $Harness
-Show-Row 'Open' @{ guard = 'Claude Code'; skip = 'Claude Code'; manual = 'Claude Code'; hermes = 'Hermes Agent'; 'hermes-yolo' = 'Hermes Agent'; opencode = 'OpenCode'; 'opencode-yolo' = 'OpenCode'; 'opencode-web' = 'OpenCode web page'; web = 'Web chat' }[$Harness] `
-  @{ guard = 'Qwen checks each command'; skip = 'never asks'; manual = 'asks you first'; hermes = 'asks when unsure'; 'hermes-yolo' = 'never asks'; opencode = 'asks you first'; 'opencode-yolo' = 'never asks' }[$Harness]
+Show-Row 'Open' @{ guard = 'Claude Code'; skip = 'Claude Code'; manual = 'Claude Code'; hermes = 'Hermes Agent'; 'hermes-yolo' = 'Hermes Agent'; opencode = 'OpenCode'; 'opencode-yolo' = 'OpenCode'; 'opencode-web' = 'OpenCode web page'; 'opencode-web-yolo' = 'OpenCode web page'; web = 'Web chat' }[$Harness] `
+  @{ guard = 'Qwen checks each command'; skip = 'never asks'; manual = 'asks you first'; hermes = 'asks when unsure'; 'hermes-yolo' = 'never asks'; opencode = 'asks you first'; 'opencode-yolo' = 'never asks'; 'opencode-web-yolo' = 'always allows' }[$Harness]
 if (-not $env:BASALT_WORKDIR) { $WorkDir = if (Get-Setting 'workDir') { Get-Setting 'workDir' } else { Join-Path $HOME 'Documents\Claude-work' } }
 $newPort = [int](Get-Setting 'port')
 if ($newPort -ne $Port -and (Test-Path $RunF)) { Stop-Basalt }   # the running one listens on the old port
@@ -1517,9 +1518,9 @@ if ($Harness -like 'hermes*') {
 }
 
 # --- OpenCode as a web page --------------------------------------------------------------------------------------------------
-if ($Harness -eq 'opencode-web') {
+if ($Harness -like 'opencode-web*') {
   New-Item -ItemType Directory -Force $WorkDir | Out-Null
-  $webAsk = (Get-Setting 'webAsk') -and -not $SkipPermissions
+  $webAsk = ($Harness -eq 'opencode-web') -and [bool](Get-Setting 'webAsk')
   Set-OpenCodeConfig $OpenCodeExe $Ctx $webAsk ([IO.Path]::GetFileNameWithoutExtension($Pack)) (Get-Setting 'webLocalOnly')
   if ($script:OpenCodeV1) { Fail 'The web page needs OpenCode 2. Update it with:  npm install -g @opencode/cli@latest' }
   $webPort = [int](Get-Setting 'webPort'); $local = "http://127.0.0.1:$webPort"
@@ -1558,7 +1559,7 @@ if ($Harness -eq 'opencode-web') {
     $rows += , @('Works in', $WorkDir)
     Show-Panel 'OpenCode is open in your browser' $rows 'Keep this window open and the PC awake: closing it stops the page.'
     if ($webAsk) { Say 'OpenCode asks on the page before it runs a command or changes a file.' }
-    else { Say 'Approval prompts are OFF: OpenCode runs commands and edits files on this PC without asking.' 'Yellow' }
+    else { Say 'Always allow is ON: OpenCode runs commands and edits files on this PC without asking, for every signed-in device.' 'Yellow' }
     Say ''
     Show-Keys @(@('L', 'sign-in link'), @('S', 'stop'))
     while ($true) {

@@ -80,12 +80,13 @@ The **Basalt** shortcut asks which of these you want:
    project config in `Documents\Claude-work\.opencode\opencode.jsonc`, so your global OpenCode setup is not changed.
    If you put your own config at that path, the script leaves it alone.
 7. **OpenCode that never asks.** This is OpenCode's own default: it runs commands and edits files freely.
-8. **OpenCode as a web page**, here and on your other devices (see below).
-9. **Basalt's web chat** in your browser.
+8. **OpenCode as a web page**, here and on your other devices (see below). It asks you first.
+9. **OpenCode as a web page, always allow.** The same page, but it runs commands and edits files freely.
+10. **Basalt's web chat** in your browser.
 
 You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
 (`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts), `-OpenCodeWeb`
-or `-Web`. Other options:
+(`-OpenCodeWeb -SkipPermissions` to always allow) or `-Web`. Other options:
 
 - `-Settings` changes the defaults.
 - `-Status` shows what is installed and running.
@@ -105,7 +106,9 @@ device and works for five minutes. Without a sign-in, the page only says that it
 
 - **Whoever is signed in can run commands on your PC.** The first start makes a random password. You can change it in
   Settings > OpenCode web page, and it is saved only in `settings.json` on your PC.
-- OpenCode asks on the page before it runs a command or changes a file, unless you turn that off in Settings.
+- OpenCode asks on the page before it runs a command or changes a file. To stop the questions, pick **Web page, always allow** in the
+  menu. For the **OpenCode Web + Basalt** shortcut, turn them off in Settings > OpenCode web page. Either way, every signed-in
+  device can then change files and run commands on your PC without a question.
 - The page only offers the model on your PC. OpenCode's own cloud models are switched off there unless you turn them on.
 - Keep the PC awake. The page stops when it sleeps.
 
