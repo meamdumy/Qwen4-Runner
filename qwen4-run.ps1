@@ -1,4 +1,4 @@
-# qwen4-run.ps1 - set up Basalt on this PC, pick a model from the LM Studio folder, serve it, and open Claude Code on it.
+# qwen4-run.ps1 - set up Basalt on this PC, pick a model from the models folder, serve it, and open Claude Code on it.
 #
 # You need: an NVIDIA RTX 50-series (Blackwell) card with its driver, about 40 GB of free disk for the recommended model,
 # and ideally 32 GB of RAM or more. Setup installs everything else, asking first: Basalt, Python 3.12 (if missing),
@@ -9,7 +9,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 # Setup then makes desktop shortcuts; use those afterwards: "Basalt" (asks which harness), "Claude Code + Basalt",
 # "Hermes + Basalt", "OpenCode + Basalt", "Basalt Chat" (the web chat) and "Basalt Settings".
-# The first run asks where to make the Qwen4-Runner folder that holds everything; models go in LM Studio's models folder. Claude Code works in Documents\Claude-work.
+# The first run asks where to make the Qwen4-Runner folder that holds everything; then it asks where the model goes. Claude Code works in Documents\Claude-work.
 #
 #   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
 #   qwen4-run.ps1 -Setup     run the setup again (new API key, network access, download another model)
@@ -362,27 +362,32 @@ function Save-Setting([string]$name, $value) {
   $s | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $SettingsF
 }
 
-# First run: where to make the Qwen4-Runner folder (Basalt, its Python and CUDA libraries: about 3 GB; models stay in
-# LM Studio's models folder)
-function Select-InstallFolder {
-  $docs = [Environment]::GetFolderPath('MyDocuments')
-  $choices = @([IO.Path]::Combine($HOME, $AppName), [IO.Path]::Combine($docs, $AppName))
-  $i = Select-Menu "Where should the $AppName folder go?" @($choices[0], $choices[1], 'Somewhere else...') -Notes @('recommended', $(if ($docs -match 'OneDrive') { 'synced by OneDrive' }), 'pick a folder') `
-    -Help @("It takes about 3 GB. The model itself goes in LM Studio's models folder.", "It takes about 3 GB$(if ($docs -match 'OneDrive') { ', which OneDrive would upload' }). The model itself goes in LM Studio's models folder.", "It takes about 3 GB. The model itself goes in LM Studio's models folder.")
-  if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
-  if ($i -lt 2) { return $choices[$i] }
-  $parent = $null
+# Windows' folder window, or a typed path when that is closed or can't open. '' = nothing chosen
+function Read-Folder([string]$title, [string]$prompt) {
+  $dir = $null
   if (-not $script:TestQueue.Count -and -not [Console]::IsInputRedirected) {
     try {
       Add-Type -AssemblyName System.Windows.Forms
       $d = New-Object System.Windows.Forms.FolderBrowserDialog
-      $d.Description = "Choose where to make the $AppName folder"; $d.ShowNewFolderButton = $true
+      $d.Description = $title; $d.ShowNewFolderButton = $true
       Say '  (a folder window is open; it may be behind this one)' 'DarkGray'
-      if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $parent = $d.SelectedPath }
+      if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dir = $d.SelectedPath }
     } catch {}
   }
-  if (-not $parent) { $parent = Read-Line "Folder to make $AppName in (for example D:\Apps)" }
-  $parent = ([string]$parent).Trim().Trim('"')
+  if (-not $dir) { $dir = Read-Line $prompt }
+  return ([string]$dir).Trim().Trim('"')
+}
+
+# First run: where to make the Qwen4-Runner folder (Basalt, its Python and CUDA libraries: about 3 GB; setup asks
+# separately where the model goes)
+function Select-InstallFolder {
+  $docs = [Environment]::GetFolderPath('MyDocuments')
+  $choices = @([IO.Path]::Combine($HOME, $AppName), [IO.Path]::Combine($docs, $AppName))
+  $i = Select-Menu "Where should the $AppName folder go?" @($choices[0], $choices[1], 'Somewhere else...') -Notes @('recommended', $(if ($docs -match 'OneDrive') { 'synced by OneDrive' }), 'pick a folder') `
+    -Help @('It takes about 3 GB, without the model.', "It takes about 3 GB, without the model$(if ($docs -match 'OneDrive') { '. OneDrive would upload it' }).", 'It takes about 3 GB, without the model.')
+  if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
+  if ($i -lt 2) { return $choices[$i] }
+  $parent = Read-Folder "Choose where to make the $AppName folder" "Folder to make $AppName in (for example D:\Apps)"
   if (-not $parent) { Say 'Cancelled.'; exit 0 }
   try { $parent = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($parent)) } catch { Fail "'$parent' is not a folder path. Run the script again." }
   $drive = [IO.Path]::GetPathRoot($parent)
@@ -518,8 +523,8 @@ function Edit-Settings {
     $i = Select-Menu 'Settings' (@($SettingGroups.Values) + @('Reset everything', 'Done')) $at -Notes ($what + @('back to the defaults; your API key and models stay', '')) -Heads @{ $keys.Count = '' } -Leave 'back'
     if ($i -lt 0 -or $i -eq $keys.Count + 1) { return }
     if ($i -eq $keys.Count) {
-      if ((Select-Menu 'Put all settings back to the defaults?' @('No', 'Yes, reset them') -Help (@('Your API key and models stay.') * 2) -Leave 'back') -eq 1) {
-        foreach ($d in $SettingDefs) { if ($null -ne (Load-Settings).($d.Key)) { Save-Setting $d.Key $(if ($d.Key -eq 'network') { $false } else { $null }) } }
+      if ((Select-Menu 'Put all settings back to the defaults?' @('No', 'Yes, reset them') -Help (@('Your API key, models and models folder stay.') * 2) -Leave 'back') -eq 1) {
+        foreach ($d in $SettingDefs) { if ($d.Key -ne 'modelsDir' -and $null -ne (Load-Settings).($d.Key)) { Save-Setting $d.Key $(if ($d.Key -eq 'network') { $false } else { $null }) } }
         Say 'Everything is back to the defaults.' 'Green'
       }
       continue
@@ -868,8 +873,7 @@ function Get-SetupProblems {
   return $p
 }
 
-function Find-Packs {
-  $lm = Get-LMStudioFolder
+function Find-Packs([string]$lm = (Get-LMStudioFolder)) {
   if (-not (Test-Path $lm)) { return @() }
   return @(Get-ChildItem $lm -Recurse -Filter '*.basalt' -File -ErrorAction SilentlyContinue |
            Where-Object { $_.Length -gt 100MB -and $_.Name -notmatch 'Muse-Glimmer' } | Sort-Object Name)   # Muse Glimmer has its own runner
@@ -977,7 +981,7 @@ function Get-HfCommand {
 function Get-Model {
   $lm = Get-LMStudioFolder
   $items = @($Catalog | ForEach-Object { $_.Name }) + 'Skip for now'
-  $i = Select-Menu 'Download a Basalt model into your LM Studio folder?' $items -Notes @($Catalog | ForEach-Object { "$($_.GB) GB" })
+  $i = Select-Menu "Download a Basalt model into $($lm)?" $items -Notes @($Catalog | ForEach-Object { "$($_.GB) GB" })
   if ($i -lt 0 -or $i -ge $Catalog.Count) { return }
   $m = $Catalog[$i]
   $dir = Join-Path $lm ($m.Repo -replace '/', '\')
@@ -986,7 +990,7 @@ function Get-Model {
   $freeGB = [math]::Round((Get-PSDrive $drive.Name).Free / 1GB, 1)
   $have = Get-Item (Join-Path $dir $m.File) -ErrorAction SilentlyContinue
   if (-not $have -and $freeGB -lt $m.GB + 2) {
-    Fail ("$($m.File) needs $($m.GB) GB and drive $($drive.Name): has $freeGB GB free. Free up space (or move LM Studio's models folder) and run the setup again.")
+    Fail ("$($m.File) needs $($m.GB) GB and drive $($drive.Name): has $freeGB GB free. Free up space, or choose another models folder with -Settings (Runner), and run the setup again.")
   }
   Say "Downloading $($m.File) to $dir (it resumes if interrupted)..." 'Cyan'
   & (Get-HfCommand) download $m.Repo $m.File --local-dir $dir
@@ -1100,12 +1104,62 @@ function Install-Shortcut([switch]$Quiet) {
   if (-not $Quiet) { Say "Desktop shortcuts: $(($Shortcuts | ForEach-Object { $_.Name }) -join ', ')  (they run $installed)" 'Green' }
 }
 
+# --- Where the models go (asked once, in the first setup; later: Settings > Runner > Models folder) --------------------
+function Get-FreeGB([string]$path) {
+  try { return [math]::Round((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($path))).AvailableFreeSpace / 1GB, 1) } catch { return $null }
+}
+
+# What is wrong with a folder for models, or '' when it is fine (it is created then)
+function Test-ModelsFolder([string]$dir) {
+  if ($dir -notmatch '^[A-Za-z]:\\') { return "'$dir' is not a full folder path on a drive, such as D:\Models." }
+  $drive = [IO.Path]::GetPathRoot($dir)
+  if (-not [IO.Directory]::Exists($drive)) { return "There is no drive $drive on this PC." }
+  if ((New-Object IO.DriveInfo $drive).DriveFormat -in 'FAT', 'FAT32') { return "Drive $drive uses FAT32, which can't hold files over 4 GB." }
+  $free = Get-FreeGB $dir; $least = ($Catalog | ForEach-Object { $_.GB } | Measure-Object -Minimum).Minimum
+  if ($null -ne $free -and $free -lt $least + 2 -and -not (Find-Packs $dir)) { return "Drive $drive has only $free GB free. The smallest model needs $least GB." }
+  try {
+    [void][IO.Directory]::CreateDirectory($dir); $t = [IO.Path]::Combine($dir, [guid]::NewGuid().ToString('N') + '.tmp')
+    [IO.File]::WriteAllText($t, ''); [IO.File]::Delete($t)
+  } catch { return "Can't write to $dir. Pick another folder." }
+  return ''
+}
+
+function Select-ModelsFolder {
+  $lm = Get-LMStudioFolder; $own = [IO.Path]::Combine($Root, 'models')
+  $size = "The recommended model takes about $([math]::Round($Catalog[0].GB)) GB."
+  $note = { param($p) $f = Get-FreeGB $p; if ($null -ne $f) { "$([math]::Round($f)) GB free" } }
+  while ($true) {
+    $i = Select-Menu 'Where should the model go?' @($lm, $own, 'Somewhere else...') -Notes @("recommended, $(& $note $lm)", (& $note $own), 'pick a folder, for example on another drive') `
+      -Help @("LM Studio's models folder. $size", "Next to Basalt, in the $AppName folder. $size", "$size A fast SSD loads it sooner.")
+    if ($i -lt 0) { Say 'Cancelled.'; exit 0 }
+    $dir = @($lm, $own, '')[$i]
+    if ($i -eq 2) {
+      $dir = Read-Folder 'Choose the folder for the models' 'Folder for the models (for example D:\Models)'
+      if (-not $dir) { continue }
+      try { $dir = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($dir)) } catch { Say "  '$dir' is not a folder path." 'Yellow'; continue }
+      if ($dir -eq [IO.Path]::GetPathRoot($dir)) { $dir = [IO.Path]::Combine($dir, 'Models') }   # a whole drive: searching all of it at each start would be slow
+      $dir = $dir.TrimEnd('\')
+    }
+    $bad = Test-ModelsFolder $dir
+    if ($bad) { Say "  $bad" 'Yellow'; continue }
+    if ($i -ne 0) { Save-Setting modelsDir $dir }
+    Save-Setting modelsAsked $true   # a first setup that was interrupted doesn't ask again
+    Say "The model goes in $dir" 'Green'
+    return
+  }
+}
+
 function Invoke-Setup([switch]$Full) {
   New-Item -ItemType Directory -Force $Root, $WorkDir | Out-Null
   Say 'Setting up Basalt...' 'Cyan'
   $gpu = (& nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
   if (-not $gpu) { Fail 'No NVIDIA GPU found (nvidia-smi did not answer). Basalt needs an NVIDIA RTX 50-series card with an up-to-date driver (nvidia.com/drivers).' }
   if ($gpu -notmatch ',\s*12\.[01]') { Fail "Basalt only runs on NVIDIA Blackwell cards (RTX 50 series); this PC has: $gpu" }
+
+  $lm = Get-LMStudioFolder
+  if (-not [IO.Directory]::Exists([IO.Path]::GetPathRoot($lm))) { Fail "Your models folder is $lm, but that drive isn't there. Plug it in, or choose another models folder with -Settings (Runner), then run this script again." }
+  $s = Load-Settings   # only in the first setup, and only when there is a model to download
+  if (-not $s.app -and -not $s.modelsAsked -and -not $s.modelsDir -and -not $env:BASALT_MODELS_DIR -and -not (Find-Packs)) { Select-ModelsFolder }
 
   Install-VCRedist
   Install-Basalt
@@ -1308,18 +1362,18 @@ $Port = $newPort
 if ($Harness -like 'hermes*') { $HermesExe = Install-Hermes }
 if ($Harness -like 'opencode*') { $OpenCodeExe = Install-OpenCode }
 
-# --- Pick a model from the LM Studio folder ---------------------------------------------------------------------------
+# --- Pick a model from the models folder ---------------------------------------------------------------------------
 $packs = @(Find-Packs)
 if (-not $packs) {
-  Fail ("No Basalt models (.basalt files) in your LM Studio folder ($(Get-LMStudioFolder)).`n" +
+  Fail ("No Basalt models (.basalt files) in your models folder ($(Get-LMStudioFolder)).`n" +
         "Basalt can't load LM Studio's .gguf files. Run this script with -Setup to download one.")
 }
 $s = Load-Settings
 $labels = @(); $notes = @(); $def = 0
 for ($i = 0; $i -lt $packs.Count; $i++) {
   $p = $packs[$i]
-  $rel = $p.FullName.Substring((Get-LMStudioFolder).Length).TrimStart('\')
-  $label = $p.BaseName; $note = "{0:N1} GB  {1}" -f ($p.Length / 1e9), (Split-Path (Split-Path $rel))
+  $rel = @($p.FullName.Substring((Get-LMStudioFolder).Length).TrimStart('\') -split '\\')   # LM Studio's layout: publisher\model\file
+  $label = $p.BaseName; $note = "{0:N1} GB  {1}" -f ($p.Length / 1e9), $(if ($rel.Count -gt 1) { $rel[0] })
   if ($s.lastModel -eq $p.FullName) { $note += "  last used" }
   if ($(if ((Get-Setting 'defModel') -eq 'last') { $s.lastModel } else { Get-Setting 'defModel' }) -eq $p.FullName) { $def = $i }
   $labels += $label; $notes += $note

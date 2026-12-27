@@ -22,7 +22,7 @@ Setup installs everything else for you:
 - NVIDIA's CUDA 13 libraries (about 600 MB, kept inside the app folder; no CUDA toolkit needed)
 - The Visual C++ runtime, if it's missing
 - Claude Code, if you don't have it
-- The model, saved in LM Studio's models folder. The recommended one is
+- The model, saved in LM Studio's models folder unless you choose another one. The recommended one is
   [Qwen4 35B-A3B abliterated NVFP4](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt), about 34 GB
 - The DFlash 2 drafter, which makes generation faster, especially for code. The recommended model already includes it
 
@@ -38,8 +38,12 @@ Open PowerShell in the folder where you want to keep the script, then run:
 irm https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.ps1 -OutFile qwen4-run.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File .\qwen4-run.ps1
 ```
 
-Setup first asks where to make the `Qwen4-Runner` folder. It then installs everything and creates seven desktop
-shortcuts:
+Setup first asks where to make the `Qwen4-Runner` folder and where to put the model: LM Studio's models folder, the
+`Qwen4-Runner` folder, or any other folder, for example on a second drive. It asks about the model only the first time, and only
+if you don't have one yet. You can change the folder later in **Basalt Settings** > Runner > Models folder, but the script doesn't
+move the files for you.
+
+It then installs everything and creates seven desktop shortcuts:
 
 - **Basalt** asks which way to run the model.
 - **Claude Code + Basalt** starts Basalt and opens Claude Code with the Qwen check.
