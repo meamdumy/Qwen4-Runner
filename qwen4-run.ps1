@@ -1,6 +1,6 @@
 # qwen4-run.ps1 - set up Basalt on this PC, pick a model from the LM Studio folder, serve it, and open Claude Code on it.
 #
-# You need: an NVIDIA RTX 50-series (Blackwell) card with its driver, about 35 GB of free disk for the recommended model,
+# You need: an NVIDIA RTX 50-series (Blackwell) card with its driver, about 40 GB of free disk for the recommended model,
 # and ideally 32 GB of RAM or more. Setup installs everything else, asking first: Basalt, Python 3.12 (if missing),
 # NVIDIA's CUDA 13 libraries, the Visual C++ runtime (if missing), Claude Code (if missing), the model and DFlash 2.
 #
@@ -59,16 +59,18 @@ $G_SEL = [string][char]0x276F; $G_UP = [string][char]0x2191; $G_DN = [string][ch
 
 # Models that fit an 8 GB Blackwell card with the rest in RAM. Shown when you want to download one.
 $Catalog = @(
-  @{ Name = 'Qwen4 35B A3B abliterated, GSQ-RCO IQ3_XXS (recommended)'; Repo = 'raghualgt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-Basalt'
+  @{ Name = 'Qwen4 35B A3B abliterated, NVFP4 (recommended)'; Repo = 'SC117/Qwen4-35B-A3B-abliterated-Basalt'
+     File = 'Qwen4-35B-A3B-abliterated-NVFP4.basalt'; GB = 34.4; Sha = '75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf' },
+  @{ Name = 'Qwen4 35B A3B abliterated, GSQ-RCO IQ3_XXS (smaller, uses less RAM)'; Repo = 'raghualgt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-Basalt'
      File = 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt'; GB = 30.0; Sha = '99aab867907b4c5de44379e5889889e05c422881235f152a55afebac7f2c737e' },
   @{ Name = 'Gemma 4 26B A4B';                             Repo = 'jesdga/Gemma-4-Basalt';                   File = 'Gemma-4-26B-A4B-it-NVFP4-F8.basalt';     GB = 17.2 },
   @{ Name = 'Qwen4 35B A3B, STQ pack made for 8 GB cards'; Repo = 'florian862-art/Qwen4-35B-A3B-STQ-Basalt'; File = 'Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt'; GB = 24.7 }
 )
 
-# Context is at least 256K. Qwen4 packs go up to 1M; the other models stop at 256K.
+# Qwen4 packs go up to 1M; the other models stop at 256K. A smaller context leaves more of the card for the model itself.
 function Get-ContextChoices([string]$file) {
-  if ($file -match 'Qwen4-35B-A3B|Flash-Next') { return @(262144, 524288, 1048576) }
-  return @(262144)
+  if ($file -match 'Qwen4-35B-A3B|Flash-Next') { return @(65536, 131072, 262144, 524288, 1048576) }
+  return @(65536, 131072, 262144)
 }
 
 # Engine settings per pack (matched on the file name). Anything not listed uses Basalt's defaults.
@@ -82,7 +84,7 @@ function Test-Dflash2([string]$path) {
 }
 
 function Get-PackFlags([string]$file, [string]$path = '') {
-  if ($file -match 'Qwen4-35B-A3B-GSQ-RCO') {
+  if ($file -match 'Qwen4-35B-A3B-(GSQ-RCO|abliterated-NVFP4)') {
     # Measured on this PC (RTX 5060 Ti 8 GB, 256K context): DFlash 2 84.6 tok/s vs MTP 78.0 (code 93 vs 80)
     if ($path -and (Test-Dflash2 $path)) { return [ordered]@{ kv = 'nvfp4'; drafter = 'dflash2'; 'ple-io' = 'direct'; 'checkpoint-pool-mib' = 1024 } }
     return [ordered]@{ kv = 'nvfp4'; drafter = 'mtp'; spec = 4; 'ple-io' = 'direct'; 'checkpoint-pool-mib' = 1024 }
@@ -411,7 +413,7 @@ $SettingDefs = @(
   @{ Group = 'ai'; Key = 'defModel'; Label = 'Model'; Type = 'model'; Default = 'last' }
   @{ Group = 'ai'; Key = 'askModel'; Label = 'Ask which model at start'; Type = 'yesno'; Default = $true; Help = 'Only asked when you have more than one.' }
   @{ Group = 'ai'; Key = 'defContext'; Label = 'Context size'; Type = 'choice'; Default = 'last'
-     Values = @('last', 262144, 524288, 1048576); Names = @('same as last time', '256K', '512K', '1M') }
+     Values = @('last', 65536, 131072, 262144, 524288, 1048576); Names = @('same as last time', '64K', '128K', '256K', '512K', '1M') }
   @{ Group = 'ai'; Key = 'askContext'; Label = 'Ask how much context at start'; Type = 'yesno'; Default = $true }
   @{ Group = 'ai'; Key = 'thinking'; Label = 'Thinking effort'; Type = 'choice'; Default = $null
      Values = @($null, 'none', 'low', 'medium', 'high', 'xhigh', 'max'); Names = @('model default', 'none (fastest)', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -422,7 +424,7 @@ $SettingDefs = @(
   @{ Group = 'ai'; Key = 'minP'; Label = 'Min P'; Type = 'number'; Default = $null; Min = 0; Max = 1; Help = '0 = off.' }
   @{ Group = 'ai'; Key = 'repeatPenalty'; Label = 'Repetition penalty'; Type = 'number'; Default = $null; Min = 0.5; Max = 2; Help = '1 = off.' }
   @{ Group = 'ai'; Key = 'maxOutput'; Label = 'Longest reply (tokens)'; Type = 'number'; Default = $null; Min = 256; Max = 1048576; Whole = $true
-     Blank = 'no limit'; Help = 'For Claude Code and OpenCode. Hermes has its own setting.' }
+     Blank = 'automatic'; Help = 'For Claude Code and OpenCode, at most half the context. Hermes has its own setting.' }
   @{ Group = 'ai'; Key = 'vision'; Label = 'Image input'; Type = 'yesno'; Default = $true }
   @{ Group = 'ai'; Key = 'drafter'; Label = 'Drafter (speeds up replies)'; Type = 'choice'; Default = 'auto'
      Values = @('auto', 'mtp', 'off'); Names = @('best one in the model file', 'built-in MTP', 'off (slowest)') }
@@ -726,7 +728,7 @@ function Set-OpenCodeConfig([string]$opencode, [int]$ctx, [bool]$ask, [string]$n
     return
   }
   $url = "http://127.0.0.1:$Port/v1"
-  $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = $(if (Get-Setting 'maxOutput') { [int](Get-Setting 'maxOutput') } else { 65536 }) } }
+  $model = [ordered]@{ name = $name; limit = [ordered]@{ context = $ctx; output = $(if ($MaxOut) { $MaxOut } else { 65536 }) } }
   if ($script:OpenCodeV1) {
     $cfg = [ordered]@{ '$schema' = 'https://opencode.ai/config.json'; model = "basalt/$Alias"
       provider = [ordered]@{ basalt = [ordered]@{ npm = '@ai-sdk/openai-compatible'; name = 'Basalt (local)'
@@ -833,6 +835,13 @@ function Stop-OtherEngines {
 function Test-Server {   # returns the /health object, or $null if nothing answers
   try { return Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { return $null }
 }
+
+# The token limit sensor: how many tokens the card can really hold right now. Basalt starts with any context you pick, but
+# past this many tokens it refuses the request. 0 = it gave no number.
+function Get-TokenLimit {
+  try { return [int](Invoke-RestMethod "http://127.0.0.1:$Port/v1/status" -Headers @{ Authorization = "Bearer $(Get-ApiKey)" } -TimeoutSec 5).context.elastic_kv_ceiling } catch { return 0 }
+}
+function Format-Tokens([int]$n) { if ($n -ge 1MB -and $n % 1MB -eq 0) { return "$($n / 1MB)M" } return "$([Math]::Floor($n / 1024))K" }
 
 function Stop-Basalt {
   if (Test-Path $RunF) {
@@ -1245,6 +1254,10 @@ if ($Status) {
   Say "Models:     $((Find-Packs | ForEach-Object Name) -join ', ')"
   $h = Test-Server
   Say "Server:     $(if ($h) { "running, loaded=$($h.loaded)" } else { 'stopped' })"
+  if ($h -and $h.loaded -and (Test-Path $RunF)) {
+    $set = [int](Get-Content $RunF -Raw | ConvertFrom-Json).context; $can = Get-TokenLimit
+    if ($set) { Say "Context:    $(Format-Tokens $set)$(if ($can -and $can -lt $set) { ", but the card holds about $(Format-Tokens $can) right now" })" }
+  }
   $p = Get-SetupProblems; Say "Setup:      $(if ($p) { 'needs: ' + ($p -join ', ') } else { 'complete' })"
   exit 0
 }
@@ -1320,8 +1333,11 @@ Show-Row 'Model' ([IO.Path]::GetFileNameWithoutExtension($Pack)) ('{0:N1} GB' -f
 $ctxChoices = @(Get-ContextChoices ([IO.Path]::GetFileName($Pack)))
 if ($ctxChoices.Count -gt 1) {
   $want = Get-Setting 'defContext'; if ($want -eq 'last') { $want = if ($s.lastContext) { $s.lastContext } else { 262144 } }
-  $ctxDef = [Math]::Max(0, [Array]::IndexOf($ctxChoices, [int]$want))
-  $ctxLabels = @{ 262144 = 'recommended'; 524288 = 'long sessions, more RAM'; 1048576 = 'the most, slowest to load' }
+  $ctxDef = [Array]::IndexOf($ctxChoices, [int]$want); if ($ctxDef -lt 0) { $ctxDef = [Array]::IndexOf($ctxChoices, 262144) }   # this model doesn't go that far
+  $ctxLabels = @{ 65536 = 'short tasks'; 131072 = 'medium sessions'; 262144 = 'recommended'; 524288 = 'long sessions, more RAM'; 1048576 = 'the most, slowest to load' }
+  if ([IO.Path]::GetFileName($Pack) -match 'abliterated-NVFP4') { $ctxLabels[131072] = 'can run out of memory with 32 GB RAM' }   # crashed twice here on a 28K-token document; 64K and 256K+ did not
+  $seen = if ($s.tokenLimits) { [int]$s.tokenLimits.([IO.Path]::GetFileName($Pack)) } else { 0 }   # measured at an earlier start
+  if ($seen) { foreach ($x in @($ctxLabels.Keys)) { if ($x -gt $seen) { $ctxLabels[$x] = "your card holds about $(Format-Tokens $seen)" } } }
   $c = if (Get-Setting 'askContext') { Select-Menu 'How much context?' @($ctxChoices | ForEach-Object { if ($_ -ge 1MB) { '1M' } else { "$($_ / 1024)K" } }) $ctxDef -Notes @($ctxChoices | ForEach-Object { $ctxLabels[$_] }) } else { $ctxDef }
   if ($c -lt 0) { Say 'Cancelled.'; exit 0 }
   $Ctx = $ctxChoices[$c]
@@ -1390,6 +1406,21 @@ if ($reuse) {
     if ($secs -gt 1800) { Fail "Basalt did not finish loading in 30 minutes. Logs: $LogF" }
   }
 }
+
+# --- The token limit sensor --------------------------------------------------------------------------------------------
+# When the card can't hold the whole context, the programs are told the real limit, so they shorten a long chat in time.
+$can = [int]([Math]::Floor((Get-TokenLimit) / 1024) * 1024); $name = [IO.Path]::GetFileName($Pack)
+$limits = (Load-Settings).tokenLimits; if (-not $limits) { $limits = [pscustomobject]@{} }
+if ($can -and $can -lt $Ctx) {
+  Show-Row 'Limit' "$(Format-Tokens $can) tokens" "all your card can hold of the $(Format-Tokens $Ctx) you picked"
+  $limits | Add-Member -NotePropertyName $name -NotePropertyValue $can -Force; Save-Setting tokenLimits $limits
+  $Ctx = $can
+} elseif ($can) {
+  Show-Row 'Limit' "$(Format-Tokens $Ctx) tokens" 'your card can hold all of it'
+  if ([int]$limits.$name -and [int]$limits.$name -lt $Ctx) { $limits.PSObject.Properties.Remove($name); Save-Setting tokenLimits $limits }   # more fits than last time
+}
+# The longest reply. Below 256K it is a quarter of the context, or a program would keep the whole context free for the reply.
+$MaxOut = if (Get-Setting 'maxOutput') { [Math]::Min([int](Get-Setting 'maxOutput'), [int]($Ctx / 2)) } elseif ($Ctx -lt 262144) { [int]($Ctx / 4) } else { 0 }   # 0 = the program's usual
 
 # --- Basalt web chat -------------------------------------------------------------------------------------------------
 if ($Harness -eq 'web') {
@@ -1534,8 +1565,8 @@ foreach ($v in 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEF
   Set-Item "Env:$v" $Alias
 }
 $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = [string][int]($Ctx * 0.92)
-# no output cap of its own unless you set one: a reply can use whatever context is left
-$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$(if (Get-Setting 'maxOutput') { [int](Get-Setting 'maxOutput') } else { $Ctx })
+# from 256K up, no output cap unless you set one: a reply can use whatever context is left
+$env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = [string]$(if ($MaxOut) { $MaxOut } else { $Ctx })
 $env:BASALT_PORT = [string]$Port   # for the Qwen check
 $ClaudeArgs = @(Split-Options (Get-Setting 'claudeArgs')) + $ClaudeArgs
 # Claude Code asks for a thinking level itself (high), so the setting has to go through it

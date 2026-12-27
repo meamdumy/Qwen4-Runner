@@ -11,7 +11,7 @@ For Muse Glimmer 1.5, see [MuseGlimmer-Runner](https://github.com/meamdumy/MuseG
 ## You need
 
 - An NVIDIA **RTX 50-series** (Blackwell) GPU with a current driver. An 8 GB card is enough.
-- About **35 GB** of free disk space for the model.
+- About **40 GB** of free disk space for the model.
 - **32 GB of RAM** or more is recommended. Parts of the model that don't fit on the GPU run from RAM.
 - Windows 10 or 11.
 
@@ -22,8 +22,9 @@ Setup installs everything else for you:
 - NVIDIA's CUDA 13 libraries (about 600 MB, kept inside the app folder; no CUDA toolkit needed)
 - The Visual C++ runtime, if it's missing
 - Claude Code, if you don't have it
-- The model, about 30 GB, saved in LM Studio's models folder
-- The DFlash 2 drafter, which makes generation faster, especially for code
+- The model, saved in LM Studio's models folder. The recommended one is
+  [Qwen4 35B-A3B abliterated NVFP4](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt), about 34 GB
+- The DFlash 2 drafter, which makes generation faster, especially for code. The recommended model already includes it
 
 Hermes Agent and OpenCode are installed only the first time you pick them: Hermes with Nous Research's official
 installer, and OpenCode with its official npm package (`@opencode/cli`), or its official Windows download if Node.js
@@ -124,9 +125,30 @@ One entry puts everything back to the defaults. The API key and downloads are un
   asked.
 - **The Qwen check is a best-effort filter, not a guarantee.** The model can be wrong. Before the fixed rules were
   added, it let through 2 of 10 harmful test commands. Every decision is written to `guard.log` in the app folder.
+- **Context sizes go from 64K to 1M tokens, but your card may hold less.** After the model loads, the script asks Basalt how
+  many tokens really fit, shows that as **Limit**, and gives OpenCode, Claude Code and Hermes the real number, so they
+  shorten a long chat before Basalt refuses it. The next time, the menu shows it beside the sizes that don't fit.
 - Basalt serves one request at a time. If something else is using it, other requests wait their turn.
-- Speeds measured on an RTX 5060 Ti 8 GB at 256K context: about 85 tokens/s with DFlash 2 (93 for code), and
-  78 tokens/s with the model's built-in MTP drafter.
+- **With the recommended model and 32 GB of RAM, use 64K or 256K rather than 128K.** At 128K, Basalt ran out of memory on a
+  28,000-token document in both of our tries. It did not at 64K, 256K, 512K or 1M.
+
+## The two Qwen4 models
+
+Setup offers two uncensored Qwen4 models. We measured both on an RTX 5060 Ti 8 GB with 32 GB of RAM, at 256K context with
+DFlash 2:
+
+| | NVFP4 (recommended) | IQ3_XXS |
+|---|---|---|
+| Download | about 34 GB | about 30 GB |
+| Right answers, out of 200 questions | 181 | 175 |
+| Writing a story | 93 tokens/s | 100 tokens/s |
+| Writing a web page | 109 tokens/s | 121 tokens/s |
+| Writing after a 200,000-token document | 48 tokens/s | 64 tokens/s |
+| Tokens the card really held at 512K | about 285,000 | about 340,000 |
+| Out-of-memory crashes | 2, both at 128K | none |
+
+The accuracy gap is small enough that it could be luck. Pick IQ3_XXS if you work with very long documents or are short on
+RAM.
 
 This project isn't affiliated with Basalt, Qwen, NVIDIA, Nous Research, OpenCode or Anthropic.
 
