@@ -11,7 +11,7 @@
 #   python3 qwen4-run.py
 # Setup then adds these to your apps and your desktop; use them afterwards: "Basalt" (asks what to open), "Claude Code +
 # Basalt", "Hermes + Basalt", "OpenCode + Basalt", "OpenCode Web + Basalt", "Basalt Chat" and "Basalt Settings".
-VERSION = '2026.12.27'
+VERSION = '2026.12.28'
 HELP = '''
   python3 qwen4-run.py          first run: setup. Later runs: pick what to open
 
@@ -1891,6 +1891,7 @@ ASK_RULES = {
 }
 READ_ONLY = set('ls cat head tail grep egrep fgrep rg less more file stat wc du df tree diff cmp which type echo printf pwd test [ true sort uniq cut jq md5sum sha256sum basename dirname realpath '
                 'readlink nl strings od hexdump column date whoami id uname free ps top nvidia-smi lsblk lscpu lsusb lspci export set unset alias declare source .'.split())
+LOSING = set('rm rmdir unlink mv truncate shred chmod chown chgrp dd find sed perl git'.split())
 OUT = r'''(?:~|\$HOME|\$\{HOME\})(?:/[^\s"'`)]*)?(?![\w-])|/(?:home|media|mnt|run/media|root)(?:/[^\s"'`)]*)?|(?:\.\.(?:/|$))+[^\s"'`)]*'''     # paths that can lead out of the work folder
 
 
@@ -1905,31 +1906,36 @@ def outside(command, cwd, work):
         return '' if any(p == w or p.startswith(w + '/') for w in work) or p.startswith('/dev/') else p
 
     command = re.sub(r'''"(?:\\.|[^"\\])*"|'[^']*\'''', lambda m: re.sub(r'[;&|\n]', ' ', m[0]), command)     # a ; or | in quotes separates nothing
-    for part in re.split(r'&&|[;|\n]|(?<![>&])&(?![>&])', command):
-        for to in re.findall(r'''>{1,2}\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)''', part):
-            p = '' if re.match(r'&', to) else out(to.strip('"\''))
-            if p:
-                return p, os.path.exists(p)
-        words = [re.sub(r'["\']', '', w) for w in re.findall(r'''(?:[^\s"']+|"[^"]*"|'[^']*')+''', part)]
-        while words and (re.match(r'\w+=', words[0]) or words[0] in ('sudo', 'env', 'nohup', 'time', 'exec', 'command', 'then', 'do', 'else', '(', '{')):
-            words.pop(0)
-        if not words:
-            continue
-        name, args = words[0].rsplit('/', 1)[-1], words if '(' in words[0] else words[1:]      # ( = a line of code, in a heredoc
-        if name in ('cd', 'pushd'):
-            here = os.path.realpath(os.path.join(here, re.sub(r'^(?:~|\$HOME|\$\{HOME\})', str(HOME), args[0] if args else '~')))
-            continue
-        if name in READ_ONLY or (name == 'find' and not re.search(r'-(?:delete|exec|ok|fprint)', part)) or (name == 'sed' and not re.search(r'\s-\w*i|--in-place', part)):
-            continue
-        loses = name in ('rm', 'rmdir', 'unlink', 'mv', 'truncate', 'shred', 'chmod', 'chown', 'chgrp', 'dd', 'find', 'sed', 'perl', 'git') or bool(re.search(r'rmtree|unlink|rmdir|remove|rmSync|\brm\b|truncate|rename|delete', part))
-        if out('.'):                # it works in a folder outside
-            return here, loses
-        if name in ('cp', 'rsync', 'install', 'ln') and '-t' not in args:
-            args = args[-1:]        # copying something in from elsewhere is fine
-        for a in args:
-            for p in re.findall(OUT, a):
-                if out(p):
-                    return out(p), loses
+    for statement in re.split(r'&&|\|\||[;\n]|(?<![>&])&(?![>&])', command):
+        stages = []
+        for part in statement.split('|'):
+            words = [re.sub(r'["\']', '', w) for w in re.findall(r"""(?:[^\s"']+|"[^"]*"|'[^']*')+""", part)]
+            while words and (re.match(r'\w+=', words[0]) or words[0] in ('sudo', 'env', 'nohup', 'time', 'exec', 'command', 'then', 'do', 'else', '(', '{')):
+                words.pop(0)
+            if words:
+                name = words[0].rsplit('/', 1)[-1]
+                reads = name in READ_ONLY or (name == 'find' and not re.search(r'-(?:delete|exec|ok|fprint)', part)) or (name == 'sed' and not re.search(r'\s-\w*i|--in-place', part))
+                loses = not reads and (name in LOSING or bool(re.search(r'rmtree|unlink|rmdir|remove|rmSync|\brm\b|truncate|rename|delete', part)))
+                stages.append((part, name, words if '(' in words[0] else words[1:], reads, loses))      # ( = a line of code, in a heredoc
+        lost = any(x[4] for x in stages)
+        for part, name, args, reads, _ in stages:
+            for to in re.findall(r"""(?<![=-])>{1,2}\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)""", part):
+                p = '' if re.match(r'&', to) else out(to.strip('"\''))
+                if p:
+                    return p, os.path.exists(p)
+            if name in ('cd', 'pushd'):
+                here = os.path.realpath(os.path.join(here, re.sub(r'^(?:~|\$HOME|\$\{HOME\})', str(HOME), args[0] if args else '~')))
+                continue
+            if reads and not (lost and len(stages) > 1):    # (but a list of files can go into a command that deletes them)
+                continue
+            if out('.'):            # it works in a folder outside
+                return here, lost
+            if name in ('cp', 'rsync', 'install', 'ln') and '-t' not in args:
+                args = args[-1:]    # copying something in from elsewhere is fine
+            for a in args:
+                for p in re.findall(OUT, a):
+                    if out(p):
+                        return out(p), lost
     return '', False
 
 

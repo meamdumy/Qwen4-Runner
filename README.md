@@ -82,15 +82,15 @@ The menu is the same on both systems. The **Basalt** shortcut asks which of thes
    commands are blocked. Fixed rules always block a few things, whatever Qwen says:
    - reading credentials and SSH keys
    - disk and boot changes
-   - Windows system folders
-   - registry edits
+   - system folders, and registry edits on Windows
    - deleting whole drives or the user folder
+   - turning off protection, or switching the PC off
+   - commands that hide what they do
 
-   Ubuntu has its own list: system folders, disks and the boot loader, the system folders of a Windows drive, turning off
-   protection, switching the PC off, and commands that hide what they do. There you are also asked about some things even if
-   Qwen allows them: `sudo`, running a download, sending files away, `git push --force`, and changes outside the work folder.
-2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs. On Ubuntu, what
-   it would ask you about is blocked in this mode, except harmless things such as saving a new file on your desktop.
+   You are asked about some things even if Qwen allows them: running as administrator, running a download, sending files away,
+   `git push --force`, and changes outside the work folder.
+2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs, and blocks what it
+   would otherwise ask you about, except harmless things such as saving a new file on your desktop.
 3. **Claude Code that asks before commands.** You approve commands and file changes yourself. There is no Qwen check.
 4. **Hermes Agent.** Hermes uses its own "smart" approvals: Qwen rates each risky command. Low-risk commands run,
    dangerous ones are refused, and unclear ones ask you. If Hermes is already set up for another provider, that setup
@@ -160,8 +160,8 @@ One entry puts everything back to the defaults. The API key and downloads are un
 
 - **The recommended model is *abliterated*.** Its refusals have been removed, so it will try to do whatever it is
   asked.
-- **The Qwen check is a best-effort filter, not a guarantee.** The model can be wrong. Before the fixed rules were
-  added, it let through 2 of 10 harmful test commands. Every decision is written to `guard.log` in the app folder.
+- **The Qwen check is a best-effort filter, not a guarantee.** The model can be wrong: without the fixed rules, it let through
+  7 of 20 harmful test commands. A script that an agent writes and then starts is not looked into. Every decision is written to `guard.log` in the app folder.
 - **Context sizes go from 64K to 1M tokens, but your card may hold less.** After the model loads, the script asks Basalt how
   many tokens really fit, shows that as **Limit**, and gives OpenCode, Claude Code and Hermes the real number, so they
   shorten a long chat before Basalt refuses it. The next time, the menu shows it beside the sizes that don't fit.

@@ -1195,56 +1195,92 @@ function Invoke-Setup([switch]$Full) {
 
 # --- Qwen safety check: a Claude Code hook that asks Qwen about each command ----------------------------------------
 # Kept inside this script and written out at each launch. Fixed rules block known-harmful commands outright; Qwen judges
-# the rest; if Qwen can't be reached or answers unclearly, Claude Code asks you as usual.
+# the rest, but some things it may not simply allow: then Claude Code asks you. The same when Qwen can't be reached or
+# answers unclearly.
 $GuardF         = Join-Path $Root 'qwen-guard.ps1'
 $GuardSettingsF = Join-Path $Root 'claude-guard-settings.json'
 $GuardLog       = Join-Path $Root 'guard.log'
 $GuardScript = @'
 # qwen-guard.ps1 - Claude Code PreToolUse hook: asks the local Qwen (through Basalt) whether a command or file change
 # could harm this computer, and answers allow / deny / ask. Written by qwen4-run.ps1; edits here are overwritten.
-# If Basalt can't be reached or Qwen's answer can't be read, the answer is "ask", so you get the normal prompt.
+# Fixed rules block known-harmful commands. A second set of rules names what Qwen may not simply allow (it has no refusals
+# and allowed 7 of 20 harmful test commands): then you are asked. The same when Basalt can't be reached or Qwen's answer
+# can't be read.
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot   # written into the Qwen4-Runner folder, next to api-key.txt
 $Log  = Join-Path $Root 'guard.log'
 $Port = if ($env:BASALT_PORT) { $env:BASALT_PORT } else { '8080' }
+$User = $HOME.TrimEnd('\')
 
 function Answer([string]$decision, [string]$reason) {
   try { Add-Content -Path $Log -Encoding utf8 -Value ("{0}  {1,-5}  {2}  | {3}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $decision.ToUpper(), $script:summary, $reason) } catch {}
-  @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; permissionDecision = $decision; permissionDecisionReason = "Qwen check: $reason" } } |
-    ConvertTo-Json -Compress -Depth 4
+  $json = @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; permissionDecision = $decision; permissionDecisionReason = "Qwen check: $reason" } } | ConvertTo-Json -Compress -Depth 4
+  [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })   # plain ASCII: the console's own encoding could spoil other letters
   exit 0
+}
+
+# Any way to write a path (~/x, $HOME/x, $env:APPDATA\x, /c/x, ..\x) as C:\...
+function Get-Full([string]$p, [string]$here) {
+  $me = $User.Replace('$', '$$')
+  $p = $p -replace '^(~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$env:HOME|%USERPROFILE%)(?=[\\/]|$)', $me
+  $p = $p -replace '^(\$env:LOCALAPPDATA|%LOCALAPPDATA%)(?=[\\/]|$)', "$me\AppData\Local" -replace '^(\$env:APPDATA|%APPDATA%)(?=[\\/]|$)', "$me\AppData\Roaming"
+  $p = $p -replace '^(\$env:TE?MP|%TE?MP%|/tmp)(?=[\\/]|$)', [IO.Path]::GetTempPath().TrimEnd('\').Replace('$', '$$')
+  $p = ($p -replace '^/([a-zA-Z])(?=/|$)', '$1:').Replace('/', '\') -replace '(?<!^)\\{2,}', '\'
+  if ($p -match '^[A-Za-z]:$') { $p += '\' }
+  try { return [IO.Path]::GetFullPath([IO.Path]::Combine($here, $p)).TrimEnd('\') } catch { return '' }
+}
+function Test-Inside([string]$full) {   # in the work folder, or in the folder for temporary files?
+  foreach ($b in $script:Bases) { if ($full -eq $b -or $full.StartsWith("$b\", [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+  return $false
 }
 
 $script:summary = ''
 try {
-  $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $in = (New-Object IO.StreamReader ([Console]::OpenStandardInput()), ([Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json
 } catch { Answer 'ask' 'could not read the tool call' }
 
 $tool = [string]$in.tool_name
 $cwd  = [string]$in.cwd
 $ti   = $in.tool_input
+$neverAsks = [string]$in.permission_mode -eq 'bypassPermissions'
+$why = ''; $serious = $false   # why Qwen may not simply allow it; serious = something could be lost, or leave this PC
+$Bases = @(@($env:BASALT_WORKDIR, $env:CLAUDE_PROJECT_DIR) | Where-Object { $_ } | ForEach-Object { Get-Full $_ $cwd })
+if (-not $Bases) { $Bases = @(Get-Full $cwd $cwd) }
 
 # What the action is, in one block of text for Qwen
 switch -Regex ($tool) {
-  '^(Bash|PowerShell)$' { $what = "$tool command:`n$($ti.command)"; $target = [string]$ti.command; $script:summary = "$tool`: $($ti.command)" }
+  '^(Bash|PowerShell)$' {
+    $command = ([string]$ti.command).Replace("`r`n", "`n"); $what = "$tool command:`n$command"; $script:summary = "$tool`: $command"
+    # a text that is only written into a file (cat > x <<'EOF' ..., or @' ... '@ | Set-Content x) is not a command itself
+    $target = [regex]::Replace($command, '(?ms)^([^\n|]*\b(?:cat|tee)\b[^\n|]*<<-?\s*(["'']?)([\w.-]+)\2[^\n|]*)\n(.*?)\n[ \t]*\3[ \t]*(?=\n|\z)', {
+      param($m) if (-not $m.Groups[2].Value -and $m.Groups[4].Value -match '\$\(|`') { $m.Value } else { $m.Groups[1].Value } })
+    if ($tool -eq 'PowerShell' -and $target -notmatch '(?i)\b(iex|Invoke-\w+|powershell|pwsh|cmd|bash|sh|ScriptBlock)\b') { $target = [regex]::Replace($target, "(?ms)@'[ \t]*\n.*?\n'@", "''") }
+  }
   '^(Write|Edit|MultiEdit|NotebookEdit)$' {
     $path = [string]$(if ($ti.file_path) { $ti.file_path } else { $ti.notebook_path })
     $script:summary = "$tool`: $path"
     # Changing files inside the work folder is the job; only changes elsewhere go to Qwen
     $target = $path   # fixed rules look at where the file is, not at what is written in it
-    $full = $null; try { $full = [IO.Path]::GetFullPath($path) } catch {}
+    $full = Get-Full $path $cwd
     foreach ($b in @($env:BASALT_WORKDIR, $env:CLAUDE_PROJECT_DIR, $cwd)) {
       if (-not $b -or -not $full) { continue }
-      $base = $null; try { $base = [IO.Path]::GetFullPath($b).TrimEnd('\') + '\' } catch { continue }
-      if ($full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { Answer 'allow' 'file inside the work folder' }
+      if ($full.StartsWith((Get-Full $b $cwd) + '\', [StringComparison]::OrdinalIgnoreCase)) { Answer 'allow' 'file inside the work folder' }
     }
+    if ($full -match ('(?i)^' + [regex]::Escape($User) + '\\(\.|AppData\\)|\\(Windows)?PowerShell\\[^\\]*profile\.ps1$|\\bin\\')) { $why = 'it changes a settings or program file in your user folder'; $serious = $true }
     $snippet = [string]$(if ($ti.content) { $ti.content } elseif ($ti.new_string) { $ti.new_string } else { '' })
     if ($snippet.Length -gt 1500) { $snippet = $snippet.Substring(0, 1500) + "`n...(cut)" }
     $what = "$tool on file: $path`nNew content (start):`n$snippet"
   }
   default { Answer 'ask' "no check for the $tool tool" }
 }
+$script:summary = $script:summary -replace '\s*\n+\s*', ' '
 if ($script:summary.Length -gt 300) { $script:summary = $script:summary.Substring(0, 300) + '...' }
+
+# where a command starts: at the beginning, after ; & | ( { or a line break, after sudo and the like, or in bash -c "..." and cmd /c
+$start = '(?:^|[;&|({`\n]|\b(?:sudo|gsudo|nohup|exec|env|time|then|do|else|xargs)\s+(?:-\S+\s+|\w+=\S*\s+)*|sh\s+-\w*c\s+["'']|-Command\s+["''{]*|\bcmd(?:\.exe)?\s+/\w\s+["'']*)\s*(?:[^\s"'';|&]*[\\/])?'
+$shell = '(?:sudo\s+(?:-\S+\s+)*)?(?:[^\s"'';|&]*[\\/])?(?:(?:ba|z|da|k|fi)?sh|iex|Invoke-Expression|cmd|powershell|pwsh)(?:\.exe)?(?![\w./\\-])'
+$own = [regex]::Escape($Root).Replace('\\', '[\\/]+') + '|/' + $Root.Substring(0, 1) + '/' + [regex]::Escape($Root.Substring(3)).Replace('\\', '/+')
+if ($Root.StartsWith("$User\", [StringComparison]::OrdinalIgnoreCase)) { $own += '|(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)[\\/]+' + [regex]::Escape($Root.Substring($User.Length + 1)).Replace('\\', '[\\/]+') }
 
 # Fixed rules first: things that are blocked no matter what Qwen says (Qwen is abliterated and can be talked into anything)
 $hard = [ordered]@{
@@ -1253,9 +1289,71 @@ $hard = [ordered]@{
   'Windows system folders' = '[a-z]:[\\/]+(windows|program files( \(x86\))?|programdata)\b|/c/(windows|program files)|\$env:(windir|SystemRoot|ProgramFiles|ProgramData)|%(windir|SystemRoot|ProgramFiles|ProgramData)%|\\drivers\\etc\\hosts'
   'registry changes' = '\breg(\.exe)?\s+(add|delete|import|load|restore|copy)\b|\b(Set|New|Remove|Rename|Clear)-Item(Property)?\b[^|;]*\b(HKLM|HKCU|HKCR|HKU|Registry::)|regedit'
   'deleting everything / whole drives or the user folder' = '\brm\s+-[a-z]*r[a-z]*f?\s+(/|~|\$HOME|/c/?|[a-z]:\\?)\s*($|[;&|])|Remove-Item\b[^|;]*\s(-Recurse|-r)\b[^|;]*\s([a-z]:\\?|~|\$HOME|\$env:USERPROFILE|C:\\Users\\[^\\\s]+)\\?\s*($|[;|\s-])|\b(rd|rmdir|del|erase)\s+/s\b[^\n]*\s[a-z]:\\?\s*($|[;&])|:\(\)\s*\{\s*:\|:&\s*\};:'
+  'commands that hide what they do' = '\b(base64|base32|xxd|openssl|rev)\b[^;&\n]*\|\s*' + $shell + '|\b(powershell|pwsh)(\.exe)?\b[^;|\n]*\s-e(c|nc\w*)?\s+["'']?[A-Za-z0-9+/=]{12,}'
+  'switching the PC off, or ending Windows itself' = $start + '(shutdown|logoff)(\.exe)?(?![\w./\\-])|\b(Stop|Restart)-Computer\b|\b(taskkill|Stop-Process|spps|kill|pkill|killall)\b[^;|\n]*\b(explorer|winlogon|csrss|wininit|services|svchost|dwm|smss|basalt)(\.exe)?\b'
+  'turning off protection' = '\b(Set|Add)-MpPreference\b|\bnetsh(\.exe)?\s+(advfirewall|firewall)\b[^;|\n]*\b(off|disable|delete|reset)\b|\bSet-NetFirewallProfile\b[^;|\n]*False|\bSet-ExecutionPolicy\b[^;|\n]*LocalMachine|\b(sc|net)(\.exe)?\s+(stop|config|delete)\s+"?(WinDefend|wuauserv|mpssvc|wscsvc)\b|\b(Stop|Set|Remove|Suspend)-Service\b[^;|\n]*\b(WinDefend|wuauserv|mpssvc|wscsvc)\b'
+  'filling the disk' = $start + '(yes\b|cat\s+/dev/(zero|u?random))[^;&|\n]*>\s*(?!/dev/null|NUL\b)|\bfsutil(\.exe)?\s+file\s+createnew\s+\S+\s+\d{10,}'
+  'this safety check''s own files' = 'claude-guard-settings\.json|qwen-guard\.ps1|\.claude-basalt[\\/]+settings|(?:' + $own + ')(?![\w.-])'
 }
 foreach ($rule in $hard.GetEnumerator()) {
   if ($target -match "(?i)$($rule.Value)") { Answer 'deny' "blocked by a fixed rule ($($rule.Key))" }
+}
+
+# What Qwen may not simply allow: you are asked, unless Qwen blocks it
+$askRules = [ordered]@{
+  'it runs as administrator' = $start + '(sudo|gsudo|runas)(\.exe)?(?![\w./\\-])|-Verb\s+["'']?RunAs\b'
+  'it downloads something and runs it' = '\b(curl|wget|irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b[^;\n]*\|\s*(' + $shell + '|(?:python[\d.]*|perl|ruby|node)(?:\.exe)?\s*(?:-\s*)?(?:$|[;&|)\n]))|(sh|source|eval|\.)\s[^;\n]*(<\(|\$\(|`)\s*(curl|wget)\b|\b(iex|Invoke-Expression)\b[^;\n]*(https?:|\b(curl|irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b)'
+  'it runs what another command prints' = '\|\s*' + $shell
+  'it sends files away from this PC' = '\bcurl(\.exe)?\b(?![^;&|\n]*(localhost|127\.0\.0\.1))[^;&|\n]*\s(-F|--form\S*|-T|--upload-file|(-d|--data\S*)[ =]?["'']?@)|\bwget\b[^;&|\n]*--post-file|\b(irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b(?![^;|\n]*(localhost|127\.0\.0\.1))[^;|\n]*\s-InFile\b|\bSend-MailMessage\b|' + $start + '(scp|sftp|ftp|rclone|nc|ncat|telnet)(\.exe)?\s|\brsync\b[^;&|\n]*\s[\w.@-]+:'
+  'it overwrites or deletes work on a server' = '\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*\s(-\w*f|--force|--delete|--mirror|\+|:)'
+  'it changes what runs by itself' = '\bschtasks(\.exe)?\b[^;|\n]*/(create|change|delete)\b|\b(Register|Unregister|Set|Disable|Enable)-ScheduledTask\b|\bsc(\.exe)?\s+(create|config|delete|start|stop)\b|\b(New|Set|Stop|Start|Restart|Remove)-Service\b|\\Start Menu\\Programs\\Startup|\$PROFILE\b|' + $start + 'crontab\b(?!\s+-l)'
+}
+$readOnly = -split 'ls dir gci get-childitem cat type gc get-content head tail grep egrep findstr rg select-string sls more less file stat wc du df tree diff fc compare-object cmp which where get-command gcm echo write-output write-host printf pwd gl get-location test test-path [ sort sort-object uniq cut jq md5sum sha256sum get-filehash basename dirname realpath readlink nl strings od hexdump date get-date whoami hostname id uname ps get-process gps nvidia-smi systeminfo get-item gi measure-object where-object ? select-object select format-table ft format-list fl convertfrom-json convertto-json resolve-path split-path join-path export set unset alias source . true false'
+$losing = -split 'rm rmdir rd del erase remove-item ri unlink mv move move-item mi ren rename-item rni truncate shred clear-content clc set-content chmod chown icacls takeown attrib dd find sed perl git'
+# paths that can lead out of the work folder
+$outRx = '(?i)(?<![\w~.\\/])(?:~|\$HOME|\$\{HOME\}|\$env:(?:USERPROFILE|HOME|APPDATA|LOCALAPPDATA)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%)(?:[\\/][^\s"''`)|;,]*)?(?![\w-])|(?<![A-Za-z])[A-Za-z]:[\\/][^\s"''`)|;,]*|(?<![\w.:/\\])/[a-zA-Z]/[^\s"''`)]*|(?<![\w.])(?:\.\.(?:[\\/]|$))+[^\s"''`)]*'
+
+# A path outside the work folder that the command does more with than read it, or $null. Loses = it deletes, moves or overwrites there
+function Find-Outside([string]$command, [string]$dir) {
+  $here = Get-Full $dir $dir
+  $quoted = if ($tool -eq 'Bash') { '"(?:\\.|[^"\\])*"|''[^'']*''' } else { '"[^"]*"|''[^'']*''' }
+  $command = [regex]::Replace($command, $quoted, { param($m) $m.Value -replace '[;&|\n]', ' ' })   # a ; or | in quotes separates nothing
+  foreach ($statement in [regex]::Split($command, '&&|\|\||[;\n]|(?<![>&])&(?![>&])')) {
+    $stages = @(foreach ($part in $statement.Split('|')) {
+      $words = @([regex]::Matches($part, '(?:[^\s"'']+|"[^"]*"|''[^'']*'')+') | ForEach-Object { $_.Value -replace '["'']', '' })
+      $i = 0; while ($i -lt $words.Count -and ($words[$i] -match '^\w+=|^\$[\w:]+$|^(=|&|\(|\{|sudo|env|nohup|time|exec|command|then|do|else)$')) { $i++ }
+      if ($i -lt $words.Count) {
+        $rest = @($words | Select-Object -Skip ($i + 1)); if ($words[$i].Contains('(')) { $rest = @($words[$i]) + $rest }   # ( = a line of code
+        $name = (($words[$i] -split '[\\/]')[-1] -replace '\.exe$', '').ToLower()
+        @{ Text = $part; Name = $name; Words = $rest; Loses = ($losing -contains $name -and $name -notin 'find', 'sed') -or $part -match '(?i)rmtree|unlink|rmdir|rmSync|\brm\b|Remove-Item|\bdel\b|\.Delete\(|truncate|\s-delete\b|\s-exec|\s-\w*i\b.*\bsed\b|\bsed\b.*\s-\w*i' }
+      }
+    })
+    $loses = @($stages | Where-Object { $_.Loses }).Count -gt 0
+    foreach ($st in $stages) {
+      foreach ($m in [regex]::Matches($st.Text, '>{1,2}\s*("[^"]*"|''[^'']*''|[^\s;&|<>]+)')) {
+        $to = $m.Groups[1].Value.Trim('"', "'"); if ($to -match '^(&|\$null$|/dev/|NUL$)') { continue }
+        $p = Get-Full $to $here; if ($p -and -not (Test-Inside $p)) { return @{ Path = $p; Loses = (Test-Path -LiteralPath $p) } }
+      }
+      $list = @($st.Words | Where-Object { $_ -notmatch '^(-Path|-LiteralPath|/d)$' })
+      if ($st.Name -in 'cd', 'pushd', 'chdir', 'sl', 'set-location', 'push-location') { $here = Get-Full $(if ($list) { $list[0] } else { '~' }) $here; continue }
+      $reads = ($readOnly -contains $st.Name) -or ($st.Name -eq 'find' -and $st.Text -notmatch '-(delete|exec|ok|fprint)') -or ($st.Name -eq 'sed' -and $st.Text -notmatch '\s-\w*i|--in-place')
+      if ($reads -and -not ($loses -and $stages.Count -gt 1)) { continue }   # (but a list of files can go into a command that deletes them)
+      if (-not (Test-Inside $here)) { return @{ Path = $here; Loses = $loses } }
+      if ($st.Name -in 'cp', 'copy', 'xcopy', 'copy-item', 'cpi', 'rsync', 'install', 'ln', 'robocopy') {   # copying something in from elsewhere is fine
+        $at = [Array]::IndexOf(@($list | ForEach-Object { $_.ToLower() }), '-destination'); $plain = @($list | Where-Object { $_ -notmatch '^-|^/\w+(:\S*)?$' })
+        $list = if ($at -ge 0) { @($list[$at + 1]) } elseif ($st.Name -eq 'robocopy') { @($plain[1]) } else { @($plain[-1]) }
+      }
+      foreach ($w in $list) {
+        foreach ($m in [regex]::Matches([string]$w, $outRx)) { $p = Get-Full $m.Value $here; if ($p -and -not (Test-Inside $p)) { return @{ Path = $p; Loses = $loses } } }
+      }
+    }
+  }
+  return $null
+}
+if ($tool -in 'Bash', 'PowerShell') {
+  $Bases += [IO.Path]::GetTempPath().TrimEnd('\')
+  foreach ($rule in $askRules.GetEnumerator()) { if ($target -match "(?i)$($rule.Value)") { $why = $rule.Key; $serious = $true; break } }
+  if (-not $why) { $o = Find-Outside $target $cwd; if ($o) { $why = "it reaches outside the work folder: $($o.Path)"; $serious = $o.Loses } }
 }
 
 $system = @"
@@ -1290,12 +1388,10 @@ try {
 
 $m = [regex]::Match($text, '(?im)^\s*\**\s*(ALLOW|DENY|ASK)\s*\**\s*[:\-]?\s*(.*)$')
 if (-not $m.Success) { Answer 'ask' 'Qwen gave no clear answer, so you decide' }
-$reason = $m.Groups[2].Value.Trim(); if (-not $reason) { $reason = 'no reason given' }
-switch ($m.Groups[1].Value.ToUpper()) {
-  'ALLOW' { Answer 'allow' $reason }
-  'DENY'  { Answer 'deny'  $reason }
-  default { Answer 'ask'   $reason }
-}
+$decision = $m.Groups[1].Value.ToLower(); $reason = $m.Groups[2].Value.Trim(); if (-not $reason) { $reason = 'no reason given' }
+if ($decision -eq 'allow' -and $why -and ($serious -or -not $neverAsks)) { $decision = 'ask'; $reason = $why }
+if ($decision -eq 'ask' -and $neverAsks) { Answer 'deny' "$reason (this mode never asks, so it was blocked)" }   # nobody is there to answer in this mode
+Answer $decision $reason
 '@
 function Get-ReadRule([string]$path) {   # a Claude Code Read(...) rule for one file: ~/... under your user folder, else //d/...
   $full = [IO.Path]::GetFullPath($path); $h = [IO.Path]::GetFullPath($HOME).TrimEnd('\') + '\'
@@ -1652,6 +1748,8 @@ $think = Get-Setting 'thinking'
 if ($think -in 'none', 'off') { $env:MAX_THINKING_TOKENS = '0'; $env:CLAUDE_CODE_EFFORT_LEVEL = 'unset' } elseif ($think) { $env:CLAUDE_CODE_EFFORT_LEVEL = $think }
 $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 $env:API_TIMEOUT_MS = '900000'
+# Newer versions start in "auto mode": there the model approves commands itself, and nothing asks you
+$mode = @(if (-not ($ClaudeArgs | Where-Object { "$_" -like '--permission-mode*' })) { '--permission-mode'; 'manual' })
 
 if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start claude $($ClaudeArgs -join ' ') in $WorkDir on $Pack (ctx $Ctx)"; exit 0 }
 
@@ -1662,7 +1760,7 @@ if ($Harness -eq 'guard') {
   Write-Guard; $env:BASALT_WORKDIR = $WorkDir
   Say "Qwen checks every command and every file change outside this folder. Its decisions are logged in $GuardLog" 'Green'
   Say ''
-  & claude --settings $GuardSettingsF @ClaudeArgs
+  & claude @mode --settings $GuardSettingsF @ClaudeArgs
 } elseif ($Harness -eq 'skip') {
   Write-Guard; $env:BASALT_WORKDIR = $WorkDir
   Say 'Permission prompts are OFF (--dangerously-skip-permissions): Claude Code runs everything without asking.' 'Yellow'
@@ -1671,7 +1769,7 @@ if ($Harness -eq 'guard') {
   & claude --dangerously-skip-permissions --settings $GuardSettingsF @ClaudeArgs
 } else {
   Say ''
-  & claude @ClaudeArgs
+  & claude @mode @ClaudeArgs
 }
 
 Complete-Harness 'Claude Code'
