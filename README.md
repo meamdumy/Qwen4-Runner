@@ -1,36 +1,52 @@
 # Qwen4-Runner
 
-One PowerShell script that runs Qwen4 35B-A3B locally with [Basalt](https://github.com/jesdga95/basalt) on an
-RTX 50-series card. You can use it in [Claude Code](https://claude.com/claude-code),
-[Hermes Agent](https://github.com/NousResearch/hermes-agent), [OpenCode](https://github.com/anomalyco/opencode) or Basalt's
-own web chat.
+One script that runs Qwen4 35B-A3B locally with [Basalt](https://github.com/jesdga95/basalt) on an RTX 50-series card. There is one
+for **Windows** (`qwen4-run.ps1`) and one for **Ubuntu** (`qwen4-run.py`). You can use the model in
+[Claude Code](https://claude.com/claude-code), [Hermes Agent](https://github.com/NousResearch/hermes-agent),
+[OpenCode](https://github.com/anomalyco/opencode) or Basalt's own web chat.
 
-The first run sets everything up, asking before each install. Later runs skip setup and go straight to the menu.
+The first run sets everything up and asks before it installs something on your PC. Later runs go straight to the menu.
 For Muse Glimmer 1.5, see [MuseGlimmer-Runner](https://github.com/meamdumy/MuseGlimmer-Runner).
 
 ## You need
 
-- An NVIDIA **RTX 50-series** (Blackwell) GPU with a current driver. An 8 GB card is enough.
+- An NVIDIA **RTX 50-series** (Blackwell) GPU. An 8 GB card is enough. On Windows, it needs a current driver; on Ubuntu, setup installs it.
 - About **40 GB** of free disk space for the model.
 - **32 GB of RAM** or more is recommended. Parts of the model that don't fit on the GPU run from RAM.
-- Windows 10 or 11.
+- Windows 10 or 11, or Ubuntu 24.04 or newer (also Ubuntu Cinnamon and the other flavours).
 
 Setup installs everything else for you:
 
 - Basalt
-- Python 3.12, if you don't have it
-- NVIDIA's CUDA 13 libraries (about 600 MB, kept inside the app folder; no CUDA toolkit needed)
-- The Visual C++ runtime, if it's missing
-- Claude Code, if you don't have it
-- The model, saved in LM Studio's models folder unless you choose another one. The recommended one is
+- NVIDIA's CUDA 13 libraries (400 to 600 MB, kept inside the app folder; no CUDA toolkit needed)
+- What your system is missing. Windows: Python 3.12 and the Visual C++ runtime. Ubuntu: NVIDIA's driver, git and curl
+- Claude Code, Hermes Agent and OpenCode, each with its official installer. On Windows, Hermes and OpenCode come the first time you
+  pick them. On Ubuntu you choose: all of them during setup, or each one the first time you pick it
+- The model. The recommended one is
   [Qwen4 35B-A3B abliterated NVFP4](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt), about 34 GB
 - The DFlash 2 drafter, which makes generation faster, especially for code. The recommended model already includes it
 
-Hermes Agent and OpenCode are installed only the first time you pick them: Hermes with Nous Research's official
-installer, and OpenCode with its official npm package (`@opencode/cli`), or its official Windows download if Node.js
-isn't installed.
+## Install on Ubuntu
 
-## Install
+Open a terminal and run:
+
+```bash
+wget -O qwen4-run.py https://raw.githubusercontent.com/meamdumy/Qwen4-Runner/main/qwen4-run.py && python3 qwen4-run.py
+```
+
+Setup asks its questions first and then works by itself. If NVIDIA's driver is missing, it installs that first and offers to restart
+the PC; afterwards, open **Basalt** on your desktop and the setup goes on. Ubuntu asks for your password for the driver, git, curl and
+Tailscale. Everything else needs no password and stays in your home folder.
+
+You get the same seven entries as on Windows (see below), in your apps and on your desktop.
+
+**Windows on the same PC?** Setup looks for the model on the Windows drive. It can copy it to Ubuntu, so nothing is downloaded again,
+or use it from there. The Windows drive is only read, never changed.
+
+To remove it all, delete the `Qwen4-Runner` folder, the file `.qwen4-runner` in your home folder, and the `qwen4-runner-*.desktop` files
+on your desktop and in `~/.local/share/applications`. Claude Code, Hermes and Tailscale are normal installs of their own.
+
+## Install on Windows
 
 Open PowerShell in the folder where you want to keep the script, then run:
 
@@ -59,7 +75,7 @@ If you downloaded the file from the browser instead, run `Unblock-File .\qwen4-r
 
 ## Ways to run it
 
-The **Basalt** shortcut asks which of these you want:
+The menu is the same on both systems. The **Basalt** shortcut asks which of these you want:
 
 1. **Claude Code with the Qwen check.** Before each command, and before each file change outside
    `Documents\Claude-work`, Qwen is asked whether it could harm the PC. Safe work runs without prompts, and harmful
@@ -69,8 +85,13 @@ The **Basalt** shortcut asks which of these you want:
    - Windows system folders
    - registry edits
    - deleting whole drives or the user folder
-2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs.
-3. **Claude Code that asks before commands.** This is Claude Code's normal behavior, with no Qwen check.
+
+   Ubuntu has its own list: system folders, disks and the boot loader, the system folders of a Windows drive, turning off
+   protection, switching the PC off, and commands that hide what they do. There you are also asked about some things even if
+   Qwen allows them: `sudo`, running a download, sending files away, `git push --force`, and changes outside the work folder.
+2. **Claude Code with `--dangerously-skip-permissions`.** It never asks you anything. The Qwen check still runs. On Ubuntu, what
+   it would ask you about is blocked in this mode, except harmless things such as saving a new file on your desktop.
+3. **Claude Code that asks before commands.** You approve commands and file changes yourself. There is no Qwen check.
 4. **Hermes Agent.** Hermes uses its own "smart" approvals: Qwen rates each risky command. Low-risk commands run,
    dangerous ones are refused, and unclear ones ask you. If Hermes is already set up for another provider, that setup
    is left alone and Basalt is used for that launch only.
@@ -84,22 +105,31 @@ The **Basalt** shortcut asks which of these you want:
 9. **OpenCode as a web page, always allow.** The same page, but it runs commands and edits files freely.
 10. **Basalt's web chat** in your browser.
 
-You can also pick a mode from the command line: `-Claude`, `-SkipPermissions`, `-Manual`, `-Hermes`
-(`-Hermes -SkipPermissions` for `--yolo`), `-OpenCode` (`-OpenCode -SkipPermissions` for no prompts), `-OpenCodeWeb`
-(`-OpenCodeWeb -SkipPermissions` to always allow) or `-Web`. Other options:
+You can also pick a mode from the command line:
 
-- `-Settings` changes the defaults.
-- `-Status` shows what is installed and running.
-- `-Stop` stops the server and frees the GPU.
-- `-Setup` runs setup again.
-- `-Update` installs the newest Basalt.
+| Windows | Ubuntu | |
+|---|---|---|
+| `-Claude` | `--claude` | Claude Code with the Qwen check |
+| `-SkipPermissions` | `--skip-permissions` | Claude Code that never asks |
+| `-Manual` | `--manual` | Claude Code that asks before commands |
+| `-Hermes` | `--hermes` | Hermes. Add the never-asks option for `--yolo` |
+| `-OpenCode` | `--opencode` | OpenCode. Add the never-asks option for no prompts |
+| `-OpenCodeWeb` | `--opencode-web` | OpenCode as a web page. Add the never-asks option to always allow |
+| `-Web` | `--web` | Basalt's web chat |
+| `-Settings` | `--settings` | change the defaults |
+| `-Status` | `--status` | what is installed and running |
+| `-Stop` | `--stop` | stop the server and free the GPU |
+| `-Setup` | `--setup` | run setup again |
+| `-Update` | `--update` | install the newest Basalt |
+
+For example `.\qwen4-run.ps1 -OpenCode -SkipPermissions`, or `python3 qwen4-run.py --opencode --skip-permissions`.
 
 ## OpenCode as a web page, on your other devices too
 
-Pick **OpenCode web page** in the menu, use the **OpenCode Web + Basalt** shortcut, or run `qwen4-run.ps1 -OpenCodeWeb`. The script starts the
-model and OpenCode's own web page, and signs your browser in. If [Tailscale](https://tailscale.com/download) is installed
-and connected, your other Tailscale devices can open the page as long as the window stays open. Nothing is opened to the
-internet or in Windows Firewall.
+Pick **Web page** in the menu, use the **OpenCode Web + Basalt** shortcut, or start the script with `-OpenCodeWeb` (Ubuntu:
+`--opencode-web`). The script starts the model and OpenCode's own web page, and signs your browser in. If
+[Tailscale](https://tailscale.com/download) is installed and connected, your other Tailscale devices can open the page as long as the
+window stays open. Nothing is opened to the internet or in your firewall. On Ubuntu, the script can install and connect Tailscale for you.
 
 To sign in on another device, press **L** in the PC's window: it shows a link that signs in one
 device and works for five minutes. Without a sign-in, the page only says that it finds no server.
@@ -114,7 +144,7 @@ device and works for five minutes. Without a sign-in, the page only says that it
 
 ## Settings
 
-Open **Basalt Settings**, run `-Settings`, or pick **Settings** in the harness menu. Changes apply at the next launch, and
+Open **Basalt Settings**, or pick **Settings** in the menu. Changes apply at the next launch, and
 Basalt restarts by itself when it has to.
 
 | Group | What you can change |
@@ -124,7 +154,7 @@ Basalt restarts by itself when it has to.
 | OpenCode web page | password, whether to ask before commands, cloud models, Tailscale, port |
 | Runner | port, network access, unload when idle, models folder, extra Basalt options |
 
-One entry puts everything back to the defaults. The API key and downloads are under `-Setup`.
+One entry puts everything back to the defaults. The API key and downloads are under `-Setup` (Ubuntu: `--setup`).
 
 ## Please read
 
@@ -139,12 +169,15 @@ One entry puts everything back to the defaults. The API key and downloads are un
   Hermes. Change the percentage or turn it off in Settings > AI model. If chats fail to compact, or you open big files with a small
   context, try 80%: the summary has to fit into what is left. Basalt's own web chat doesn't have it.
 - Basalt serves one request at a time. If something else is using it, other requests wait their turn.
-- **With the recommended model and 32 GB of RAM, use 64K or 256K rather than 128K.** At 128K, Basalt ran out of memory on a
-  28,000-token document in both of our tries. It did not at 64K, 256K, 512K or 1M.
+- **On Windows with the recommended model and 32 GB of RAM, use 64K or 256K rather than 128K.** At 128K, Basalt v0.7.3 ran out of
+  memory on a 28,000-token document in both of our tries. It did not at 64K, 256K, 512K or 1M. On Ubuntu with Basalt v0.11.0 the same
+  test went through.
+- **How the Ubuntu version was tested:** on Ubuntu 26.04 inside Windows (WSL2) with an RTX 5060 Ti 8 GB, with the real model, and its icons
+  on the Cinnamon desktop. It has not yet run on a PC started with Ubuntu, so please report what doesn't work there.
 
 ## The two Qwen4 models
 
-Setup offers two uncensored Qwen4 models. We measured both on an RTX 5060 Ti 8 GB with 32 GB of RAM, at 256K context with
+Setup offers two uncensored Qwen4 models. We measured both on Windows, on an RTX 5060 Ti 8 GB with 32 GB of RAM, at 256K context with
 DFlash 2:
 
 | | NVFP4 (recommended) | IQ3_XXS |
