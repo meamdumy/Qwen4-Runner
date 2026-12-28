@@ -172,8 +172,9 @@ One entry puts everything back to the defaults. The API key and downloads are un
 - **On Windows with the recommended model and 32 GB of RAM, use 64K or 256K rather than 128K.** At 128K, Basalt v0.7.3 ran out of
   memory on a 28,000-token document in both of our tries. It did not at 64K, 256K, 512K or 1M. On Ubuntu with Basalt v0.11.0 the same
   test went through.
-- **How the Ubuntu version was tested:** on a PC that runs Ubuntu Cinnamon 26.04, and in detail on Ubuntu 26.04 inside Windows (WSL2)
-  with an RTX 5060 Ti 8 GB and the real model. If something doesn't work for you, please report it.
+- **How the Ubuntu version was tested:** setup and the model on a PC that runs Ubuntu Cinnamon 26.04. Claude Code, Hermes and OpenCode with
+  the real model so far only on Ubuntu 26.04 inside Windows (WSL2), with an RTX 5060 Ti 8 GB. Opening the web page through Tailscale was
+  only tested with a stand-in for Tailscale. If something doesn't work for you, please report it.
 
 ## The two Qwen4 models
 
