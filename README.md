@@ -38,6 +38,8 @@ Setup asks its questions first and then works by itself. If NVIDIA's driver is m
 the PC; afterwards, open **Basalt** on your desktop and the setup goes on. Ubuntu asks for your password for the driver, git, curl and
 Tailscale. Everything else needs no password and stays in your home folder.
 
+To get a newer version of the script later, run the same command again.
+
 You get the same seven entries as on Windows (see below), in your apps and on your desktop.
 
 **Windows on the same PC?** Setup looks for the model on the Windows drive. It can copy it to Ubuntu, so nothing is downloaded again,
@@ -67,7 +69,7 @@ It then installs everything and creates seven desktop shortcuts:
 - **OpenCode + Basalt** starts Basalt and opens OpenCode. It installs OpenCode the first time.
 - **OpenCode Web + Basalt** opens OpenCode as a web page, on this PC and your other devices.
 - **Basalt Chat** opens the web chat directly.
-- **Basalt Settings** changes the defaults.
+- **Basalt Settings** changes the defaults and the API key.
 
 If you installed before a shortcut existed, the next launch adds the missing ones. It also gives the shortcuts their own icons.
 
@@ -116,7 +118,7 @@ You can also pick a mode from the command line:
 | `-OpenCode` | `--opencode` | OpenCode. Add the never-asks option for no prompts |
 | `-OpenCodeWeb` | `--opencode-web` | OpenCode as a web page. Add the never-asks option to always allow |
 | `-Web` | `--web` | Basalt's web chat |
-| `-Settings` | `--settings` | change the defaults |
+| `-Settings` | `--settings` | change the defaults or the API key |
 | `-Status` | `--status` | what is installed and running |
 | `-Stop` | `--stop` | stop the server and free the GPU |
 | `-Setup` | `--setup` | run setup again |
@@ -152,9 +154,13 @@ Basalt restarts by itself when it has to.
 | AI model | model, context size, auto-compact, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
 | Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
 | OpenCode web page | password, whether to ask before commands, cloud models, Tailscale, port |
-| Runner | port, network access, unload when idle, models folder, extra Basalt options |
+| Runner | port, network access, API key, unload when idle, models folder, extra Basalt options |
 
-One entry puts everything back to the defaults. The API key and downloads are under `-Setup` (Ubuntu: `--setup`).
+**Changing the API key:** type or paste your own, or press `-` to have a new one made. The next launch restarts Basalt with it. Everything
+the script opens gets the key by itself, but close programs that are still open and open them again. On your other devices, type in the
+new key.
+
+One entry puts everything back to the defaults, except the API key and your models. Downloads are under `-Setup` (Ubuntu: `--setup`).
 
 ## Please read
 

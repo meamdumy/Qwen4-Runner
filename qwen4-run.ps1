@@ -13,7 +13,7 @@
 #
 #   qwen4-run.ps1          first run: setup (download Basalt, Python env, API key, model); later runs: skip setup and launch
 #   qwen4-run.ps1 -Setup     run the setup again (new API key, network access, download another model)
-#   qwen4-run.ps1 -Settings  change the defaults: context, thinking, temperature, harness, port, and so on
+#   qwen4-run.ps1 -Settings  change the defaults: context, thinking, temperature, harness, port, API key, and so on
 #   qwen4-run.ps1 -Update    install the newest Basalt release
 #   qwen4-run.ps1 -Stop      stop the Basalt server (frees the GPU)
 #   qwen4-run.ps1 -Status    show what is installed and running
@@ -335,19 +335,20 @@ function Select-Menu([string]$title, [string[]]$items, [int]$default = 0, [strin
 }
 
 # A typed value, with the same in-place look:  title, help, what Enter and - do. It clears itself too.
-function Read-Field([string]$title, [string]$now, [string]$help, [string]$blank, [string]$problem) {
+function Read-Field([string]$title, [string]$now, [string]$help, [string]$dash, [string]$problem) {
   if (-not $Fancy -or $script:TestQueue.Count) {
     if ($help) { Say "  $help" 'DarkGray' }
     if ($problem) { Say "  $problem" 'Yellow' }
-    return Read-Line "$title, now $now. New value (Enter = no change, - = $blank)"
+    return Read-Line "$title, now $now. New value (Enter = no change, - = $dash)"
   }
   $w = Get-Width
   $lines = @(if (-not $script:Fresh) { '' }) + @("  $(Paint $title 'bold')", '') + @(if ($help) { @(Split-Lines $help ($w - 4) | ForEach-Object { "    $(Paint $_ 'dim')" }) + '' })
-  $lines += "    $(Paint 'Now  ' 'dim')   $now"; $lines += ''; $lines += "    $(Paint ' Enter ' 'key') keep it     $(Paint ' - ' 'key') default ($blank)"; $lines += ''
+  $lines += "    $(Paint 'Now  ' 'dim')   $now"; $lines += ''; $lines += "    $(Paint ' Enter ' 'key') keep it     $(Paint ' - ' 'key') $dash"; $lines += ''
   if ($problem) { $lines += "  $(Paint '!' 'warn') $problem"; $lines += '' }
   Write-Host ($lines -join "`r`n"); Write-Host "  $(Paint $G_SEL 'pick') " -NoNewline
   $in = [Console]::ReadLine()
-  $used = $lines.Count + 1 + [Math]::Floor((4 + "$in".Length) / [Console]::WindowWidth)
+  $used = 1 + [Math]::Floor((4 + "$in".Length) / [Console]::WindowWidth)
+  foreach ($l in $lines) { $used += [Math]::Max(1, [Math]::Ceiling(($l -replace "$E\[[\d;]*m").Length / [Console]::WindowWidth)) }   # a long value takes more than one line
   [Console]::Write("$E[${used}A`r$E[J")
   return $in
 }
@@ -462,6 +463,8 @@ $SettingDefs = @(
 
   @{ Group = 'runner'; Key = 'port'; Label = 'Port'; Type = 'number'; Default = 8080; Min = 1024; Max = 65535; Whole = $true }
   @{ Group = 'runner'; Key = 'network'; Label = 'Let other devices use it'; Type = 'yesno'; Default = $false; Help = 'They need the API key, and Windows Firewall must allow the port.' }
+  @{ Group = 'runner'; Key = 'apiKey'; Label = 'API key'; Type = 'key'; Default = $null   # kept in api-key.txt, not in settings.json
+     Help = 'The programs opened from here get it by themselves; other devices need it typed in. A long one is harder to guess.' }
   @{ Group = 'runner'; Key = 'idleMinutes'; Label = 'Unload when idle (minutes)'; Type = 'number'; Default = $null; Min = 1; Max = 1440; Whole = $true
      Blank = 'never'; Help = 'Frees the GPU after this long without requests; the next one loads the model again.' }
   @{ Group = 'runner'; Key = 'modelsDir'; Label = 'Models folder'; Type = 'folder'; Default = $null; Blank = "LM Studio's" }
@@ -481,6 +484,7 @@ function Format-Setting($def) {
     'yesno'  { return $(if ($v) { 'yes' } else { 'no' }) }
     'choice' { for ($i = 0; $i -lt $def.Values.Count; $i++) { if ("$($def.Values[$i])" -eq "$v") { return $def.Names[$i] } } }
     'model'  { return $(if ($v -eq 'last') { 'same as last time' } else { [IO.Path]::GetFileNameWithoutExtension($v) }) }
+    'key'    { $k = Get-ApiKey; return $(if (-not $k) { 'not set' } elseif ($k.Length -lt 12) { 'set' } else { "ends in $($k.Substring($k.Length - 4))" }) }
   }
   if ($null -eq $v) { return $(if ($def.Blank) { $def.Blank } else { 'model default' }) }
   return [Convert]::ToString($v, [Globalization.CultureInfo]::InvariantCulture)
@@ -497,11 +501,18 @@ function Edit-Setting($def) {
     if ($i -ge 0) { Save-Setting $def.Key $values[$i] }
     return
   }
-  $blank = if ($def.Blank) { $def.Blank } elseif ($null -ne $def.Default) { $def.Default } else { 'model default' }
+  $isKey = $def.Type -eq 'key'
+  $dash = if ($isKey) { 'make a new one' } else { "default ($(if ($def.Blank) { $def.Blank } elseif ($null -ne $def.Default) { $def.Default } else { 'model default' }))" }
+  $shown = if ($isKey -and (Get-ApiKey)) { Get-ApiKey } else { Format-Setting $def }   # the list shows only the end of the key, this screen all of it
   $problem = ''
   while ($true) {
-    $in = "$(Read-Field "Settings  $G_IN  $($SettingGroups[$def.Group])  $G_IN  $($def.Label)" (Format-Setting $def) $def.Help $blank $problem)".Trim()
+    $in = "$(Read-Field "Settings  $G_IN  $($SettingGroups[$def.Group])  $G_IN  $($def.Label)" $shown $def.Help $dash $problem)".Trim()
     if (-not $in) { return }
+    if ($isKey) {
+      $problem = if ($in -ne '-') { Get-KeyProblem $in }
+      if ($problem) { continue }
+      Save-ApiKey $(if ($in -eq '-') { New-ApiKey } else { $in }); return
+    }
     if ($in -eq '-') { Save-Setting $def.Key $null; return }
     if ($def.Type -eq 'number') {
       $n = 0.0
@@ -524,7 +535,7 @@ function Edit-Settings {
   while ($true) {
     $keys = @($SettingGroups.Keys)
     $what = @($keys | ForEach-Object { @{ ai = 'model, context size, auto-compact, thinking'; basalt = 'GPU memory, layers in RAM, chat memory format'; harness = 'which one opens, work folder, extra options'
-        web = 'password, permissions, Tailscale'; runner = 'port, other devices, models folder' }[$_] })
+        web = 'password, permissions, Tailscale'; runner = 'port, other devices, API key, models folder' }[$_] })
     $i = Select-Menu 'Settings' (@($SettingGroups.Values) + @('Reset everything', 'Done')) $at -Notes ($what + @('back to the defaults; your API key and models stay', '')) -Heads @{ $keys.Count = '' } -Leave 'back'
     if ($i -lt 0 -or $i -eq $keys.Count + 1) { return }
     if ($i -eq $keys.Count) {
@@ -825,7 +836,16 @@ function Start-TailscaleShare([int]$p) {   # @{ Proc; Name; Ip }, or $null when 
   return $null
 }
 
-function Get-ApiKey { if (Test-Path $KeyFile) { return (Get-Content $KeyFile -TotalCount 1).Trim() } return '' }
+# The API key: Basalt asks every program for it. It has its own file, which Basalt reads when it starts.
+function Get-ApiKey { if (Test-Path $KeyFile) { return "$(Get-Content $KeyFile -TotalCount 1)".Trim() } return '' }
+function New-ApiKey { $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); return 'bsk-' + (($b | ForEach-Object { $_.ToString('x2') }) -join '') }
+function Save-ApiKey([string]$k) { New-Item -ItemType Directory -Force $Root | Out-Null; [IO.File]::WriteAllText($KeyFile, $k) }
+function Get-KeyProblem([string]$k) {   # what is wrong with a typed key, or '': every program must be able to send it
+  if ($k -cmatch '[^A-Za-z0-9._~+/=-]') { return 'Use only letters, digits and - _ . ~ + / = (no spaces).' }
+  if ($k -cnotmatch '^[A-Za-z0-9]') { return 'Start it with a letter or a digit.' }
+  if ($k.Length -lt 4) { return 'Use at least 4 characters.' }
+  return ''
+}
 
 function Complete-Harness([string]$name) {   # the harness closed: stop Basalt, keep it, or ask (Settings > Harness)
   $do = Get-Setting 'afterClose'
@@ -858,6 +878,12 @@ function Stop-OtherEngines {
 
 function Test-Server {   # returns the /health object, or $null if nothing answers
   try { return Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { return $null }
+}
+
+function Test-ServerKey {   # does the running Basalt take the saved key? It keeps the one it was started with
+  try { [void](Invoke-RestMethod "http://127.0.0.1:$Port/v1/status" -Headers @{ Authorization = "Bearer $(Get-ApiKey)" } -TimeoutSec 5) }
+  catch { if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) { return $false } }
+  return $true
 }
 
 # The token limit sensor: how many tokens the card can really hold right now. Basalt starts with any context you pick, but
@@ -962,15 +988,14 @@ function Install-Python {
 function Set-ApiKey([switch]$Ask) {
   if ((Get-ApiKey) -and -not $Ask) { return }
   Say ''
-  Say 'Basalt API key: Claude Code sends it to Basalt, and any other device that uses Basalt needs it too.'
-  $k = (Read-Line 'Paste an API key, or press Enter to make a new one' -Secret).Trim()
-  if (-not $k) {
-    $bytes = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $k = 'bsk-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
-    Say "  made a new key (saved in $KeyFile)"
-  } else { Say "  key saved in $KeyFile" }
-  New-Item -ItemType Directory -Force $Root | Out-Null
-  [IO.File]::WriteAllText($KeyFile, $k)
+  Say 'Basalt API key: Claude Code sends it to Basalt, and any other device that uses Basalt needs it too. You can change it later in Settings, under Runner.'
+  do {
+    $k = (Read-Line 'Paste an API key, or press Enter to make a new one' -Secret).Trim()
+    $problem = if ($k) { Get-KeyProblem $k }
+    if ($problem) { Say "  $problem" 'Yellow' }
+  } while ($problem)
+  Save-ApiKey $(if ($k) { $k } else { New-ApiKey })
+  Say $(if ($k) { "  key saved in $KeyFile" } else { "  made a new key (saved in $KeyFile)" })
 }
 
 function Set-Network {
@@ -1376,7 +1401,8 @@ installing packages for the project, git commands that do not force-push or dele
 "@
 
 try {
-  $key = (Get-Content (Join-Path $Root 'api-key.txt') -TotalCount 1).Trim()
+  # the key this window was opened with; the one in the file may have been changed since
+  $key = if ($env:ANTHROPIC_AUTH_TOKEN) { $env:ANTHROPIC_AUTH_TOKEN } else { (Get-Content (Join-Path $Root 'api-key.txt') -TotalCount 1).Trim() }
   $body = @{
     model = 'basalt'; max_tokens = 80; temperature = 0; reasoning_effort = 'none'
     messages = @(@{ role = 'system'; content = $system }, @{ role = 'user'; content = $what })
@@ -1439,7 +1465,7 @@ if ($Setup -or $problems) {
   if ($problems -and -not $Setup) { Say "Setup needed: $($problems -join ', ')" 'DarkGray' }
   Invoke-Setup -Full:$Setup
 } else {
-  if ($Fancy) { Show-Header } else { Say "Basalt $((Load-Settings).version) is set up. (-Settings changes the defaults; -Setup changes the key or models.)" 'DarkGray' }
+  if ($Fancy) { Show-Header } else { Say "Basalt $((Load-Settings).version) is set up. (-Settings changes the defaults and the API key; -Setup downloads more models.)" 'DarkGray' }
   # installs made before a shortcut was added get it now
   $missing = @($Shortcuts | Where-Object { -not (Test-Path (Get-ShortcutPath $_.Name)) } | ForEach-Object { $_.Name })
   if (($missing -or -not (Test-Path $IconMark)) -and -not $env:BASALT_DRY_RUN) { Install-Shortcut -Quiet; if ($missing) { Say "Added desktop shortcuts: $($missing -join ', ')" 'Green' } }
@@ -1538,12 +1564,16 @@ if (Get-Setting 'idleMinutes') { $entry['idle-unload'] = 60 * [int](Get-Setting 
 $cfgText = [ordered]@{ version = 2; models = @($entry); server = $server } | ConvertTo-Json -Depth 6
 $sameCfg = (Test-Path $ConfigF) -and [IO.File]::ReadAllText($ConfigF) -eq $cfgText   # it was started with this exact config
 $extra = [string](Get-Setting 'serverArgs')
-$reuse = $health -and $running -and $sameCfg -and [string]$running.extra -eq $extra -and (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
+$newKey = $health -and -not (Test-ServerKey)
+$reuse = $health -and $running -and $sameCfg -and -not $newKey -and [string]$running.extra -eq $extra -and (Get-Process -Id $running.pid -ErrorAction SilentlyContinue)
 
 if ($reuse) {
   if ($Fancy) { Show-Row 'Ready' 'it was already running' } else { Say ''; Say "Basalt is already serving $([IO.Path]::GetFileName($Pack)); using it." 'Green' }
 } else {
-  if ($health -or $running) { Say ''; Say 'Restarting Basalt with the new settings...'; Stop-Basalt; Start-Sleep 2 }
+  if ($health -or $running) {
+    Say ''; Say $(if ($newKey) { 'Restarting Basalt with the new API key. Programs that are open now still have the old one: close them and open them again.' } else { 'Restarting Basalt with the new settings...' })
+    Stop-Basalt; Start-Sleep 2
+  }
   if ($env:BASALT_TEST_CONFIG_ONLY) { [IO.File]::WriteAllText($ConfigF, $cfgText); Say 'TEST: wrote the config, not starting Basalt'; exit 0 }
   [IO.File]::WriteAllText($ConfigF, $cfgText, (New-Object Text.UTF8Encoding $false))   # Basalt refuses a BOM
 

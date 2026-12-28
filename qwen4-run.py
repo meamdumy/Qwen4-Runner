@@ -11,7 +11,7 @@
 #   python3 qwen4-run.py
 # Setup then adds these to your apps and your desktop; use them afterwards: "Basalt" (asks what to open), "Claude Code +
 # Basalt", "Hermes + Basalt", "OpenCode + Basalt", "OpenCode Web + Basalt", "Basalt Chat" and "Basalt Settings".
-VERSION = '2026.12.28'
+VERSION = '2026.12.28.1'
 HELP = '''
   python3 qwen4-run.py          first run: setup. Later runs: pick what to open
 
@@ -23,7 +23,7 @@ HELP = '''
   --opencode-web                OpenCode as a web page; add --skip-permissions to always allow
   --web                         Basalt's own chat page in the browser
 
-  --settings                    change the defaults
+  --settings                    change the defaults or the API key
   --status                      what is installed and running
   --stop                        stop Basalt and free the graphics card
   --setup                       run the setup again (new API key, network access, another model)
@@ -446,20 +446,21 @@ def ask(prompt, secret=False):      # one typed line
     return (getpass.getpass(f"  {paint(SEL, 'pick')} ") if secret else input(prompt_mark())).strip()
 
 
-def ask_value(title, now, help, blank, problem):    # a typed setting, with the same in-place look as a menu
+def ask_value(title, now, help, dash, problem):     # a typed setting, with the same in-place look as a menu. dash: what "-" does
     if not FANCY:
         print('\n'.join(x for x in (f'\n{title}, now {now}', help, problem) if x))
-        return input(f'New value (Enter = no change, - = {blank}): ').strip()
+        return input(f'New value (Enter = no change, - = {dash}): ').strip()
     w = width()
     lines = ([] if Look.fresh else ['']) + ['  ' + paint(title, 'bold'), '']
     if help:
         lines += ['    ' + paint(x, 'dim') for x in wrap(help, w - 4)] + ['']
-    lines += [f"    {paint('Now  ', 'dim')}   {now}", '', f"    {paint(' Enter ', 'key')} keep it     {paint(' - ', 'key')} default ({blank})", '']
+    lines += [f"    {paint('Now  ', 'dim')}   {now}", '', f"    {paint(' Enter ', 'key')} keep it     {paint(' - ', 'key')} {dash}", '']
     if problem:
         lines += [f"  {paint('!', 'warn')} {problem}", '']
     print('\n'.join(lines))
     got = input(prompt_mark())
-    used = len(lines) + 1 + (4 + len(got)) // term_size()[0]
+    cols = term_size()[0]           # (a long value takes more than one line)
+    used = 1 + (4 + len(got)) // cols + sum(max(1, -(-len(re.sub(r'\x1b\[[\d;]*m', '', x)) // cols)) for x in lines)
     sys.stdout.write(f'{E}[{used}A\r{E}[J')
     return got.strip()
 
@@ -694,6 +695,8 @@ define('web', 'webPort', 'Port of the page', 'number', 4096, min=1024, max=65535
 
 define('runner', 'port', 'Port', 'number', 8080, min=1024, max=65535, whole=True)
 define('runner', 'network', 'Let other devices use it', 'yesno', False, help="They need the API key. If you turned on Ubuntu's firewall (ufw), it must allow the port.")
+define('runner', 'apiKey', 'API key', 'key',    # kept in api-key.txt, not in settings.json
+       help='The programs opened from here get it by themselves; other devices need it typed in. A long one is harder to guess.')
 define('runner', 'idleMinutes', 'Unload when idle (minutes)', 'number', None, min=1, max=1440, whole=True, blank='never',
        help='Frees the GPU after this long without requests; the next one loads the model again.')
 define('runner', 'modelsDir', 'Models folder', 'folder', None, blank="LM Studio's, or models in the Qwen4-Runner folder")
@@ -714,6 +717,9 @@ def format_setting(d):
         return d['names'][d['values'].index(v)]
     if d['kind'] == 'model':
         return 'same as last time' if v == 'last' else Path(v).stem
+    if d['kind'] == 'key':
+        k = api_key()
+        return 'not set' if not k else f'ends in {k[-4:]}' if len(k) >= 12 else 'set'
     return str(v) if v is not None else d['blank'] or 'model default'
 
 
@@ -727,12 +733,19 @@ def edit_setting(d):
         if i >= 0:
             save(d['key'], values[i])
         return
-    blank = d['blank'] or ('model default' if d['default'] is None else str(d['default']))
+    is_key = d['kind'] == 'key'
+    dash = 'make a new one' if is_key else f"default ({d['blank'] or ('model default' if d['default'] is None else d['default'])})"
     problem = ''
     while True:
-        got = ask_value(title, format_setting(d), d['help'], blank, problem)
+        # the list shows only the end of the key, this screen all of it
+        got = ask_value(title, is_key and api_key() or format_setting(d), d['help'], dash, problem)
         if not got:
             return
+        if is_key:
+            problem = '' if got == '-' else key_problem(got)
+            if problem:
+                continue
+            return save_api_key(new_api_key() if got == '-' else got)
         if got == '-':
             return save(d['key'], None)
         if d['kind'] == 'number':
@@ -755,7 +768,7 @@ def edit_setting(d):
 def edit_settings():
     at, groups = 0, list(GROUPS)
     about = {'ai': 'model, context size, auto-compact, thinking', 'harness': 'which one opens, work folder, extra options',
-             'web': 'password, permissions, Tailscale', 'runner': 'port, other devices, models folder'}
+             'web': 'password, permissions, Tailscale', 'runner': 'port, other devices, API key, models folder'}
     while True:
         i = menu('Settings', [GROUPS[g] for g in groups] + ['Reset everything', 'Done'], at,
                  notes=[about[g] for g in groups] + ['back to the defaults; your API key and models stay'], heads={len(groups): ''}, leave_word='back')
@@ -787,11 +800,28 @@ def work_dir():
     return Path(docs if docs and docs != str(HOME) else HOME / 'Documents') / 'Claude-work'
 
 
+# The API key: Basalt asks every program for it. It has its own file, which Basalt reads when it starts.
 def api_key():
     try:
         return F('api-key.txt').read_text('utf-8').split('\n')[0].strip()
     except OSError:
         return ''
+
+
+def new_api_key():
+    return 'bsk-' + secrets.token_hex(24)
+
+
+def save_api_key(k):
+    write(F('api-key.txt'), k, private=True)
+
+
+def key_problem(k):                 # what is wrong with a typed key, or '': every program must be able to send it
+    if re.search(r'[^A-Za-z0-9._~+/=-]', k):
+        return 'Use only letters, digits and - _ . ~ + / = (no spaces).'
+    if not re.match(r'[A-Za-z0-9]', k):
+        return 'Start it with a letter or a digit.'
+    return '' if len(k) >= 4 else 'Use at least 4 characters.'
 
 
 # --- Where models are --------------------------------------------------------------------------------------------------
@@ -1117,11 +1147,11 @@ def doctor():                       # Basalt's own check of the driver, the card
 
 def ask_api_key():
     say()
-    say('Basalt API key: the programs here send it to Basalt, and any other device that uses Basalt needs it too.')
-    k = ask('Paste an API key, or press Enter to make a new one', secret=True)
-    new = not k
-    write(F('api-key.txt'), k or 'bsk-' + secrets.token_hex(24), private=True)
-    say(f"{'Made a new key' if new else 'Key saved'} ({F('api-key.txt')})", 'ok')
+    say('Basalt API key: the programs here send it to Basalt, and any other device that uses Basalt needs it too. You can change it later in Settings, under Runner.')
+    while (k := ask('Paste an API key, or press Enter to make a new one', secret=True)) and key_problem(k):
+        say(key_problem(k), 'warn')
+    save_api_key(k or new_api_key())
+    say(f"{'Key saved' if k else 'Made a new key'} ({F('api-key.txt')})", 'ok')
 
 
 def ask_network():
@@ -1709,6 +1739,16 @@ def health():                       # the server's /health answer, or None
         return None
 
 
+def key_accepted():                 # does the running Basalt take the saved key? It keeps the one it was started with
+    try:
+        web(f"http://127.0.0.1:{setting('port')}/v1/status", headers={'Authorization': f'Bearer {api_key()}'}, timeout=5)
+    except urllib.error.HTTPError as e:
+        return e.code != 401
+    except (OSError, ValueError):
+        pass
+    return True
+
+
 def token_limit():                  # how many tokens the card can really hold right now; past that Basalt refuses a request. 0 = no number
     try:
         return int(web(f"http://127.0.0.1:{setting('port')}/v1/status", headers={'Authorization': f'Bearer {api_key()}'}, timeout=5)['context']['elastic_kv_ceiling'])
@@ -1767,11 +1807,12 @@ def serve(pack, ctx):               # starts Basalt with this model, or keeps th
         same = F('basalt_config.json').read_text('utf-8') == cfg    # was it started with exactly these settings?
     except OSError:
         same = False
-    if up and up.get('loaded') and r and same and r.get('extra') == extra:
+    new_key = bool(up) and not key_accepted()
+    if up and up.get('loaded') and r and same and not new_key and r.get('extra') == extra:
         row('Ready', 'it was already running')
     else:
         if up or r:
-            say('Restarting Basalt with the new settings...')
+            say('Restarting Basalt with the new API key. Programs that are open now still have the old one: close them and open them again.' if new_key else 'Restarting Basalt with the new settings...')
             stop_basalt()
         stop_other_engines()
         if not port_free(setting('port')):
@@ -2014,8 +2055,9 @@ def guard_hook():
     # fixed rules first: blocked no matter what Qwen says (Qwen is abliterated and can be talked into anything)
     if rule:
         answer('deny', f'blocked by a fixed rule ({rule})')
+    key = os.environ.get('ANTHROPIC_AUTH_TOKEN') or api_key()   # the one this window was opened with; the saved one may have been changed since
     try:
-        r = web(f"http://127.0.0.1:{os.environ.get('BASALT_PORT') or setting('port')}/v1/chat/completions", timeout=120, headers={'Authorization': f'Bearer {api_key()}'},
+        r = web(f"http://127.0.0.1:{os.environ.get('BASALT_PORT') or setting('port')}/v1/chat/completions", timeout=120, headers={'Authorization': f'Bearer {key}'},
                 body={'model': ALIAS, 'max_tokens': 80, 'temperature': 0, 'reasoning_effort': 'none',
                       'messages': [{'role': 'system', 'content': GUARD_PROMPT.replace('{cwd}', cwd)}, {'role': 'user', 'content': what}]})
         said = str(r['choices'][0]['message']['content'])
