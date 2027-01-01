@@ -152,17 +152,19 @@ device and works for five minutes. Without a sign-in, the page only says that it
 
 ## OpenCode on your phone
 
-1. Install the OpenCode app from [opencode.ai/mobile](https://opencode.ai/mobile) (Google Play or App Store).
-2. Pick **Phone app** in the menu, or use the **OpenCode Phone + Basalt** shortcut. The first time, it asks whether the app may reach this PC
-   over the internet.
-3. Scan the QR code with the app. A code works once, for five minutes; press **N** for a new one.
+1. On the phone, install the OpenCode app from [opencode.ai/mobile](https://opencode.ai/mobile) and the [Tailscale](https://tailscale.com/download)
+   app. Connect Tailscale on the phone and on this PC, with the same account.
+2. On this PC, pick **Phone app** in the menu, or use the **OpenCode Phone + Basalt** shortcut.
+3. Scan the QR code with the OpenCode app. A code works once, for five minutes; press **N** for a new one.
 
-This is `opencode pair --remote` with your own model behind it. The traffic goes through OpenTunnel, OpenCode's own tunnel, encrypted from end to
-end, so the phone doesn't need Tailscale.
+This works from anywhere, not only on your Wi-Fi: Tailscale connects the phone straight to this PC, encrypted. Nothing is opened to the internet.
 
 - **A connected phone can run commands on your PC.** OpenCode asks on the phone first, unless you turn that off.
-- The access ends when you close the window. Plain `opencode pair --remote` would leave it on for every later start of OpenCode; the script keeps
-  it in a settings folder of its own, so your normal OpenCode stays as it is.
+- The access ends when you close the window.
+- **Without Tailscale on the phone:** pick **OpenTunnel** in Settings > Remote access > How the phone app connects. That is
+  `opencode pair --remote`: OpenCode's own tunnel over the internet, encrypted and behind a password. When we tried it on 1 January 2027, the tunnel
+  was broken and no device could connect. Plain `opencode pair --remote` stays on for every later start of OpenCode; the script keeps it in a
+  settings folder of its own, so your normal OpenCode stays as it is.
 
 ## Hermes on your laptop
 
@@ -186,7 +188,7 @@ Basalt restarts by itself when it has to.
 |---|---|
 | AI model | model, context size, auto-compact, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
 | Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
-| Remote access | password, whether to ask before commands, cloud models, Tailscale, ports |
+| Remote access | password, whether to ask before commands, cloud models, Tailscale, how the phone app connects, ports |
 | Runner | port, network access, API key, unload when idle, models folder, extra Basalt options |
 
 **Changing the API key:** type or paste your own, or press `-` to have a new one made. The next launch restarts Basalt with it. Everything
@@ -215,8 +217,8 @@ One entry puts everything back to the defaults, except the API key and your mode
   the real model so far only on Ubuntu 26.04 inside Windows (WSL2), with an RTX 5060 Ti 8 GB. Opening the web page through Tailscale was
   only tested with a stand-in for Tailscale. If something doesn't work for you, please report it.
 
-- **How the remote modes were tested:** the real OpenCode, Hermes and Tailscale on Windows, with a stand-in for the model. The pairing over the
-  internet (`--remote`) with a real phone, the Hermes Light app itself, and both modes on a real Ubuntu PC are not tested yet.
+- **How the remote modes were tested:** on Windows with the real model. OpenCode's Android app connected and worked over Wi-Fi. The Linux version ran
+  with stand-ins on Windows, with the real OpenCode, Hermes and Tailscale, not yet on a real Ubuntu PC.
 
 ## The two Qwen4 models
 

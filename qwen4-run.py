@@ -11,7 +11,7 @@
 #   python3 qwen4-run.py
 # Setup then adds these to your apps and your desktop; use them afterwards: "Basalt" (asks what to open), "Claude Code +
 # Basalt", "Hermes + Basalt", "OpenCode + Basalt", "OpenCode Web + Basalt", "Basalt Chat" and "Basalt Settings".
-VERSION = '2027.01.01.1'
+VERSION = '2027.01.01.2'
 HELP = '''
   python3 qwen4-run.py          first run: setup. Later runs: pick what to open
 
@@ -21,7 +21,7 @@ HELP = '''
   --hermes                      Hermes Agent; add --skip-permissions and it never asks
   --opencode                    OpenCode, asks first; add --skip-permissions and it never asks
   --opencode-web                OpenCode as a web page; add --skip-permissions to always allow
-  --opencode-phone              OpenCode for its phone app: shows the QR code; add --skip-permissions to always allow
+  --opencode-phone              OpenCode for its phone app, through Tailscale: shows the QR code; add --skip-permissions to always allow
   --hermes-remote               Hermes for Hermes Light or Hermes Desktop on your other computers, through Tailscale
   --web                         Basalt's own chat page in the browser
 
@@ -694,6 +694,9 @@ define('web', 'webLocalOnly', 'Only the model on this PC', 'yesno', True,
 define('web', 'webTailscale', 'Open it to my Tailscale devices', 'yesno', True,
        help='Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.')
 define('web', 'webPort', 'Port of the page', 'number', 4096, min=1024, max=65535, whole=True, help='Change it only if another program already uses 4096.')
+define('web', 'phoneVia', 'How the phone app connects', 'choice', 'tailscale', values=['tailscale', 'tunnel'], names=['Tailscale (only your own devices)', 'OpenTunnel (opencode pair --remote)'],
+       help='Both work from anywhere. Tailscale needs its app on the phone. OpenTunnel does not, but it puts OpenCode on the internet, behind a password.')
+define('web', 'phonePort', 'Port for the phone app', 'number', 4097, min=1024, max=65535, whole=True, help='Change it only if another program already uses 4097.')
 define('web', 'hermesPort', 'Port for Hermes', 'number', 9120, min=1024, max=65534, whole=True, help='For Hermes Light on your other computers. The next port after it is used too, on this PC only.')
 
 define('runner', 'port', 'Port', 'number', 8080, min=1024, max=65535, whole=True)
@@ -2445,9 +2448,10 @@ def open_hermes_remote(ctx):
     after('Hermes')
 
 
-# OpenCode for its phone app. The app talks to OpenCode's background server through OpenTunnel, OpenCode's own encrypted tunnel
-# (opencode pair --remote). OpenCode remembers that switch and would put every later start of its server on the internet too. So this one
-# has its own settings folder, and it runs inside this window: closing it ends the access. Your normal OpenCode is not changed.
+# OpenCode for its phone app. The app talks to OpenCode's background server: through Tailscale (the usual way), or through OpenTunnel,
+# OpenCode's own encrypted tunnel (opencode pair --remote). OpenCode remembers that tunnel and would put every later start of its server on
+# the internet too. So this server has its own settings folder, and it runs inside this window: closing it ends the access. Your normal
+# OpenCode is not changed.
 def open_phone(harness, pack, ctx, max_out):
     exe, ask_first, own, log = find_opencode(), harness == 'opencode-phone' and bool(setting('webAsk')), F('opencode-phone'), F('opencode-phone.log')
     # a config in the work folder would win over the other one, so both say the same
@@ -2456,14 +2460,21 @@ def open_phone(harness, pack, ctx, max_out):
             fail('The phone app needs OpenCode 2. Update OpenCode, then try again.')
     # only for this window: the key, the model for every folder, and the separate settings
     env = os.environ | {'QWEN4_RUNNER_API_KEY': api_key(), 'OPENCODE_CONFIG': str(own / 'basalt.jsonc'), 'XDG_CONFIG_HOME': str(own / 'config'), 'XDG_STATE_HOME': str(own / 'state')}
-    pair = [exe, 'pair'] + ([] if os.environ.get('BASALT_TEST_LOCAL_PAIR') else ['--remote'])   # tests stay off the internet
+    tunnel, port, net, share = setting('phoneVia') == 'tunnel', setting('phonePort'), None, None
+    if not port_free(port):
+        fail(f'Port {port} is already in use. Is another window like this open? Close it, or pick another port in Settings > Remote access.')
+    if not tunnel:
+        net = connect_tailscale()
+        if not net:
+            fail('The phone app reaches this PC through Tailscale. Install and connect it on both (tailscale.com/download), or pick OpenTunnel in Settings > Remote access.')
+    pair = [exe, 'pair'] + (['--remote'] if tunnel else ['--url', f'http://{net[1]}:{port}'])
 
     def ask(*args):
         return subprocess.run([exe, *args], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode('utf-8', 'replace')
 
     def start():
         with open(log, 'wb') as f:
-            p = subprocess.Popen([exe, 'serve', '--service'], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+            p = subprocess.Popen([exe, 'serve', '--service', '--hostname', '127.0.0.1', '--port', str(port)], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f)
         for _ in range(40):
             time.sleep(0.5)
             if p.poll() is not None or 'listening on' in ' '.join(tail(log)):
@@ -2477,23 +2488,33 @@ def open_phone(harness, pack, ctx, max_out):
     server = None
     try:
         ask('service', 'stop')      # one left over from a window that ended the hard way
-        if '--remote' in pair and '"remote"' not in ask('service', 'get'):
+        ask('service', 'set', 'port', str(port))
+        if not tunnel:
+            ask('service', 'unset', 'remote')   # switched from OpenTunnel: then this server must not open it again
+        elif '"remote"' not in ask('service', 'get'):
             if menu('Let the OpenCode app reach this PC over the internet?', ['Yes', 'No'], notes=['only while this window is open', 'opens nothing'],
                     help=['Traffic is encrypted from end to end, and only a phone that scanned your code gets in. That phone can then run commands on this PC through OpenCode. '
                           'It uses OpenTunnel, the service behind "opencode pair --remote".'] * 2) != 0:
                 cancel()
-            say('Setting up the tunnel (only the first time, up to a few minutes)...', 'go')
+            say('Setting up the tunnel (only the first time, up to 15 minutes)...', 'go')
             server = start()
-            said = ask('pair', '--remote', '--yes')
+            for _ in range(3):      # it goes on where it stopped
+                said = ask('pair', '--remote', '--yes')
+                if 'Timed out' not in said:
+                    break
             if '"remote"' not in ask('service', 'get'):
                 print(said[-1500:])
                 fail('OpenCode could not set up the remote access (see above).')
             ask('service', 'stop')  # OpenCode restarted it in the background: back into this window
             end_child(server)
         server = start()
+        if not tunnel:
+            share = share_page(port, net)
+            if not share:
+                fail('Tailscale could not pass OpenCode on (see above).')
         print()
         run(pair, cwd=work_dir(), env=env)
-        panel('Scan the code with the OpenCode app', [('Get the app', 'opencode.ai/mobile (Google Play, App Store)'), ('Model', pack.stem), ('Works in', str(work_dir()))],
+        panel('Scan the code with the OpenCode app', ([] if tunnel else [('On the phone', 'the Tailscale app too, connected, with the same account as this PC')]) + [('Get the app', 'opencode.ai/mobile (Google Play, App Store)'), ('Model', pack.stem), ('Works in', str(work_dir()))],
               'A code works once, for five minutes. Keep this window open and the PC awake: closing it ends the access.')
         if ask_first:
             say('OpenCode asks on the phone before it runs a command or changes a file.')
@@ -2506,6 +2527,9 @@ def open_phone(harness, pack, ctx, max_out):
             if server.poll() is not None:
                 last_lines("OpenCode's server stopped by itself. Its last lines:", log)
                 break
+            if share and share[0].poll() is not None:
+                say('Tailscale stopped passing OpenCode on. Start this again.', 'bad')
+                break
             with keyboard() if sys.stdin.isatty() else contextlib.nullcontext():
                 k = read_key(0.3).lower() if sys.stdin.isatty() else time.sleep(0.3) or ''
             if k == 's':
@@ -2516,6 +2540,7 @@ def open_phone(harness, pack, ctx, max_out):
                 show_keys(*keys)
     finally:
         show_cursor(True)
+        end_child(share[0] if share else None)
         ask('service', 'stop')
         end_child(server)
     after('The phone access')

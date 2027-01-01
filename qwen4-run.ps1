@@ -28,7 +28,7 @@
 #   qwen4-run.ps1 -OpenCode -SkipPermissions   OpenCode that never asks (its own default)
 #   qwen4-run.ps1 -OpenCodeWeb   OpenCode as a web page, on this PC and on your other devices through Tailscale
 #   qwen4-run.ps1 -OpenCodeWeb -SkipPermissions   the same page, always allowing commands and file changes
-#   qwen4-run.ps1 -OpenCodePhone   OpenCode for its phone app: shows the QR code (opencode pair --remote); -SkipPermissions as above
+#   qwen4-run.ps1 -OpenCodePhone   OpenCode for its phone app, through Tailscale: shows the QR code; -SkipPermissions as above
 #   qwen4-run.ps1 -HermesRemote    Hermes for Hermes Light or Hermes Desktop on your other computers, through Tailscale
 # Anything else is passed to claude (or hermes chat, or opencode), e.g.  qwen4-run.ps1 --continue
 # The options are read by hand, not with param(): PowerShell would take short flags meant for claude, hermes or opencode
@@ -462,6 +462,10 @@ $SettingDefs = @(
   @{ Group = 'web'; Key = 'webLocalOnly'; Label = 'Only the model on this PC'; Type = 'yesno'; Default = $true; Help = 'For the web page and the phone app. No = they also offer OpenCode''s own cloud models. What you write to those leaves this PC.' }
   @{ Group = 'web'; Key = 'webTailscale'; Label = 'Open it to my Tailscale devices'; Type = 'yesno'; Default = $true; Help = 'Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.' }
   @{ Group = 'web'; Key = 'webPort'; Label = 'Port of the page'; Type = 'number'; Default = 4096; Min = 1024; Max = 65535; Whole = $true; Help = 'Change it only if another program already uses 4096.' }
+  @{ Group = 'web'; Key = 'phoneVia'; Label = 'How the phone app connects'; Type = 'choice'; Default = 'tailscale'
+     Values = @('tailscale', 'tunnel'); Names = @('Tailscale (only your own devices)', 'OpenTunnel (opencode pair --remote)')
+     Help = 'Both work from anywhere. Tailscale needs its app on the phone. OpenTunnel does not, but it puts OpenCode on the internet, behind a password.' }
+  @{ Group = 'web'; Key = 'phonePort'; Label = 'Port for the phone app'; Type = 'number'; Default = 4097; Min = 1024; Max = 65535; Whole = $true; Help = 'Change it only if another program already uses 4097.' }
   @{ Group = 'web'; Key = 'hermesPort'; Label = 'Port for Hermes'; Type = 'number'; Default = 9120; Min = 1024; Max = 65534; Whole = $true; Help = 'For Hermes Light on your other computers. The next port after it is used too, on this PC only.' }
 
   @{ Group = 'runner'; Key = 'port'; Label = 'Port'; Type = 'number'; Default = 8080; Min = 1024; Max = 65535; Whole = $true }
@@ -1730,9 +1734,9 @@ if ($Harness -like 'hermes*') {
 }
 
 # --- OpenCode for its phone app ----------------------------------------------------------------------------------------------
-# The app talks to OpenCode's background server through OpenTunnel, OpenCode's own encrypted tunnel (opencode pair --remote). OpenCode
-# remembers that switch and would put every later start of its server on the internet too. So this one has its own settings folder,
-# and it runs inside this window: closing it ends the access. Your normal OpenCode is not changed.
+# The app talks to OpenCode's background server: through Tailscale (the usual way), or through OpenTunnel, OpenCode's own encrypted
+# tunnel (opencode pair --remote). OpenCode remembers that tunnel and would put every later start of its server on the internet too.
+# So this server has its own settings folder, and it runs inside this window: closing it ends the access. Your normal OpenCode is not changed.
 if ($Harness -like 'opencode-phone*') {
   New-Item -ItemType Directory -Force $WorkDir | Out-Null
   $ask = ($Harness -eq 'opencode-phone') -and [bool](Get-Setting 'webAsk'); $name = [IO.Path]::GetFileNameWithoutExtension($Pack); $own = Join-Path $Root 'opencode-phone'
@@ -1740,43 +1744,57 @@ if ($Harness -like 'opencode-phone*') {
   Set-OpenCodeConfig $OpenCodeExe $Ctx $ask $name (Get-Setting 'webLocalOnly') (Join-Path $own 'basalt.jsonc')
   if ($script:OpenCodeV1) { Fail 'The phone app needs OpenCode 2. Update it with:  npm install -g @opencode/cli@latest' }
   if ($env:BASALT_DRY_RUN) { Say "DRY RUN: would start OpenCode for the phone app in $WorkDir on $Pack (ctx $Ctx, ask $ask)"; exit 0 }
-  $pairArgs = @('pair', '--remote'); if ($env:BASALT_TEST_LOCAL_PAIR) { $pairArgs = @('pair') }   # tests stay off the internet
+  $tunnel = (Get-Setting 'phoneVia') -eq 'tunnel'; $pp = [int](Get-Setting 'phonePort'); $net = $null; $share = $null
+  if (Get-NetTCPConnection -State Listen -LocalPort $pp -ErrorAction SilentlyContinue) { Fail "Port $pp is already in use. Is another window like this open? Close it, or pick another port in Settings > Remote access." }
+  if (-not $tunnel) {
+    $net = Connect-Tailscale
+    if (-not $net) { Fail 'The phone app reaches this PC through Tailscale. Install and connect it on both (tailscale.com/download), or pick OpenTunnel in Settings > Remote access.' }
+  }
+  $pairArgs = if ($tunnel) { @('pair', '--remote') } else { @('pair', '--url', "http://$($net.Ip):$pp") }
   # set only for this window: the key, the model for every folder, and the separate settings
   $env:QWEN4_RUNNER_API_KEY = $Key; $env:OPENCODE_CONFIG = Join-Path $own 'basalt.jsonc'; $env:XDG_CONFIG_HOME = Join-Path $own 'config'; $env:XDG_STATE_HOME = Join-Path $own 'state'
   $ocLog = Join-Path $Root 'opencode-phone.log'; $srv = $null
   $quiet = { param([string[]]$a) $ErrorActionPreference = 'Continue'; (& $OpenCodeExe @a 2>&1 | ForEach-Object { "$_" }) -join "`n" }
   $start = {
-    $p = Start-Process -FilePath $OpenCodeExe -ArgumentList 'serve --service' -WorkingDirectory $WorkDir -NoNewWindow -PassThru -RedirectStandardOutput $ocLog -RedirectStandardError "$ocLog.err"
+    $p = Start-Process -FilePath $OpenCodeExe -ArgumentList "serve --service --hostname 127.0.0.1 --port $pp" -WorkingDirectory $WorkDir -NoNewWindow -PassThru -RedirectStandardOutput $ocLog -RedirectStandardError "$ocLog.err"
     foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; if ($p.HasExited) { break }; if ((Get-Content $ocLog -Raw -ErrorAction SilentlyContinue) -match 'listening on') { return $p } }
     if (-not $p.HasExited) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null }
     Get-Content $ocLog, "$ocLog.err" -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }; Fail 'OpenCode''s server did not start (see above).'
   }
   try {
     [void](& $quiet @('service', 'stop'))   # one left over from a window that was closed the hard way
-    if ($pairArgs -contains '--remote' -and (& $quiet @('service', 'get')) -notmatch '"remote"') {
+    [void](& $quiet @('service', 'set', 'port', "$pp"))
+    if (-not $tunnel) { [void](& $quiet @('service', 'unset', 'remote')) }   # switched from OpenTunnel: then this server must not open it again
+    elseif ((& $quiet @('service', 'get')) -notmatch '"remote"') {
       $i = Select-Menu 'Let the OpenCode app reach this PC over the internet?' @('Yes', 'No') -Notes @('only while this window is open', 'opens nothing') `
         -Help (@('Traffic is encrypted from end to end, and only a phone that scanned your code gets in. That phone can then run commands on this PC through OpenCode. It uses OpenTunnel, the service behind "opencode pair --remote".') * 2)
       if ($i -ne 0) { Say 'Cancelled.'; exit 0 }
-      Say 'Setting up the tunnel (only the first time, up to a few minutes)...' 'Cyan'
-      $srv = & $start; $out = & $quiet @('pair', '--remote', '--yes')
+      Say 'Setting up the tunnel (only the first time, up to 15 minutes)...' 'Cyan'
+      $srv = & $start
+      foreach ($try in 1..3) { $out = & $quiet @('pair', '--remote', '--yes'); if ($out -notmatch 'Timed out') { break } }   # it goes on where it stopped
       if ((& $quiet @('service', 'get')) -notmatch '"remote"') { Say $out; Fail 'OpenCode could not set up the remote access (see above).' }
       [void](& $quiet @('service', 'stop')); if (-not $srv.HasExited) { & taskkill.exe /PID $srv.Id /T /F 2>&1 | Out-Null }   # OpenCode restarted it in the background: back into this window
     }
     $srv = & $start
+    if (-not $tunnel) { $share = Start-TailscaleShare $pp $net; if (-not $share) { Fail 'Tailscale could not pass OpenCode on (see above).' } }
     Set-Location $WorkDir
     Say ''; & $OpenCodeExe @pairArgs
-    Show-Panel 'Scan the code with the OpenCode app' @(@('Get the app', 'opencode.ai/mobile (Google Play, App Store)'), @('Model', $name), @('Works in', $WorkDir)) 'A code works once, for five minutes. Keep this window open and the PC awake: closing it ends the access.'
+    $rows = @(@('Get the app', 'opencode.ai/mobile (Google Play, App Store)'), @('Model', $name), @('Works in', $WorkDir))
+    if (-not $tunnel) { $rows = @(, @('On the phone', 'the Tailscale app too, connected, with the same account as this PC')) + $rows }
+    Show-Panel 'Scan the code with the OpenCode app' $rows 'A code works once, for five minutes. Keep this window open and the PC awake: closing it ends the access.'
     if ($ask) { Say 'OpenCode asks on the phone before it runs a command or changes a file.' }
     else { Say 'Always allow is ON: OpenCode runs commands and edits files on this PC without asking.' 'Yellow' }
     Say ''; Show-Keys @(@('N', 'new code'), @('S', 'stop'))
     while ($true) {
       if ($srv.HasExited) { Say 'OpenCode''s server stopped by itself. Its last lines:' 'Red'; Get-Content $ocLog, "$ocLog.err" -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { Say "  $_" }; break }
+      if ($share -and $share.Proc.HasExited) { Say 'Tailscale stopped passing OpenCode on. Start this again.' 'Red'; break }
       $k = Read-PageKey
       if ($k -eq 's') { break }
       if ($k -eq 'n') { & $OpenCodeExe @pairArgs; Say ''; Show-Keys @(@('N', 'new code'), @('S', 'stop')) }
       Start-Sleep -Milliseconds 300
     }
   } finally {
+    if ($share -and -not $share.Proc.HasExited) { try { & taskkill.exe /PID $share.Proc.Id /T /F 2>&1 | Out-Null } catch {} }
     [void](& $quiet @('service', 'stop')); if ($srv -and -not $srv.HasExited) { try { & taskkill.exe /PID $srv.Id /T /F 2>&1 | Out-Null } catch {} }
   }
   Complete-Harness 'The phone access'
