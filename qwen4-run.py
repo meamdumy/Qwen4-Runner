@@ -11,7 +11,7 @@
 #   python3 qwen4-run.py
 # Setup then adds these to your apps and your desktop; use them afterwards: "Basalt" (asks what to open), "Claude Code +
 # Basalt", "Hermes + Basalt", "OpenCode + Basalt", "OpenCode Web + Basalt", "Basalt Chat" and "Basalt Settings".
-VERSION = '2026.12.28.1'
+VERSION = '2027.01.01.1'
 HELP = '''
   python3 qwen4-run.py          first run: setup. Later runs: pick what to open
 
@@ -21,6 +21,8 @@ HELP = '''
   --hermes                      Hermes Agent; add --skip-permissions and it never asks
   --opencode                    OpenCode, asks first; add --skip-permissions and it never asks
   --opencode-web                OpenCode as a web page; add --skip-permissions to always allow
+  --opencode-phone              OpenCode for its phone app: shows the QR code; add --skip-permissions to always allow
+  --hermes-remote               Hermes for Hermes Light or Hermes Desktop on your other computers, through Tailscale
   --web                         Basalt's own chat page in the browser
 
   --settings                    change the defaults or the API key
@@ -378,7 +380,7 @@ def menu(title, items, default=0, notes=(), heads=None, help=(), plain=None, lea
                         body.append('')
                     if heads[i]:
                         body.append('    ' + paint(heads[i], 'accent'))
-                num = '' if n > 11 else f'{i + 1}  ' if i < 9 else '0  ' if i == 9 else '   '
+                num = '' if n > 13 else f'{i + 1}  ' if i < 9 else '0  ' if i == 9 else '   '
                 t = limit(item, text_w).ljust(text_w)
                 note = limit(notes[i], note_w) if note_w >= 8 else ''
                 if i == sel:
@@ -396,7 +398,7 @@ def menu(title, items, default=0, notes=(), heads=None, help=(), plain=None, lea
             start = max(0, min(at - room // 2, len(body) - room))
             more = f'     {MORE} {len(body) - room} more'
             body = body[start:start + room]
-        jump = '' if n > 11 else f"1-{'0' if n >= 10 else n} jump   "
+        jump = '' if n > 13 else f"1-{'0' if n >= 10 else n} jump   "
         return top + body + foot + ['    ' + paint(f'{UP}{DOWN} move   {jump}Enter choose   Esc {leave_word}{more}', 'dim')]
 
     drawn, gapped, wide = 0, not Look.fresh, term_size()[0]
@@ -637,7 +639,7 @@ def save(name, value):
     write(F('settings.json'), json.dumps(s, indent=2), private=True)    # it holds the password of the web page
 
 
-GROUPS = {'ai': 'AI model', 'harness': 'Harness', 'web': 'OpenCode web page', 'runner': 'Runner'}
+GROUPS = {'ai': 'AI model', 'harness': 'Harness', 'web': 'Remote access', 'runner': 'Runner'}
 DEFS = {}
 
 
@@ -672,9 +674,9 @@ define('ai', 'kv', 'Context memory format', 'choice', 'auto', values=['auto', 'n
        help='If Basalt will not start after a change here, set it back to the first choice.')
 
 define('harness', 'defHarness', 'Harness', 'choice', 'last',
-       values=['last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'web'],
-       names=['same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo',
-              'OpenCode, asks you', 'OpenCode, never asks', 'OpenCode web page', 'OpenCode web page, always allow', 'web chat'])
+       values=['last', 'guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'hermes-remote', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'opencode-phone', 'web'],
+       names=['same as last time', 'Claude Code, Qwen checks commands', 'Claude Code, never asks', 'Claude Code, asks you', 'Hermes Agent', 'Hermes Agent, --yolo', 'Hermes for your other computers',
+              'OpenCode, asks you', 'OpenCode, never asks', 'OpenCode web page', 'OpenCode web page, always allow', 'OpenCode phone app', 'web chat'])
 define('harness', 'askHarness', 'Ask which harness at start', 'yesno', True, help='The "Basalt" icon only; the others always open their own harness.')
 define('harness', 'workDir', 'Work folder', 'folder', None, blank='Documents/Claude-work')
 define('harness', 'claudeArgs', 'Extra Claude Code options', 'text', None, blank='none', help='Added to every launch, for example: --verbose')
@@ -684,14 +686,15 @@ define('harness', 'afterClose', 'When the harness closes', 'choice', 'ask', valu
        names=['ask me', 'stop Basalt (frees the GPU)', 'keep Basalt running'])
 
 define('web', 'webPassword', 'Password', 'text', None, blank='made at the first start',
-       help='The user name is always "opencode". Whoever has this password and can reach the page can run commands on this PC.')
+       help='For the web page (user name "opencode") and for Hermes on your other computers (user name "hermes"). Whoever has it and can reach this PC can run commands on it.')
 define('web', 'webAsk', 'Ask before commands and changes', 'yesno', True,
-       help='The questions appear on the page. The mode "Web page, always allow" never asks, whatever you pick here.')
+       help='For the web page and the phone app; the questions appear there. The mode "Web page, always allow" never asks, whatever you pick here.')
 define('web', 'webLocalOnly', 'Only the model on this PC', 'yesno', True,
-       help="No = the page also offers OpenCode's own cloud models. What you write to those leaves this PC.")
+       help="For the web page and the phone app. No = they also offer OpenCode's own cloud models. What you write to those leaves this PC.")
 define('web', 'webTailscale', 'Open it to my Tailscale devices', 'yesno', True,
        help='Only while the page is running, and only to devices on your own Tailscale network. No = this PC only.')
 define('web', 'webPort', 'Port of the page', 'number', 4096, min=1024, max=65535, whole=True, help='Change it only if another program already uses 4096.')
+define('web', 'hermesPort', 'Port for Hermes', 'number', 9120, min=1024, max=65534, whole=True, help='For Hermes Light on your other computers. The next port after it is used too, on this PC only.')
 
 define('runner', 'port', 'Port', 'number', 8080, min=1024, max=65535, whole=True)
 define('runner', 'network', 'Let other devices use it', 'yesno', False, help="They need the API key. If you turned on Ubuntu's firewall (ufw), it must allow the port.")
@@ -1373,6 +1376,8 @@ ICONS = [
     ('OpenCode + Basalt', '--opencode', 'OpenCode on your own Qwen4', 'M3 5h18v14H3zM7 9.4l2.8 2.6L7 14.6M12.4 15h4.6'),
     ('OpenCode Web + Basalt', '--opencode-web', 'OpenCode as a web page, here and on your other devices',
      'M12 3.4a8.6 8.6 0 1 0 0 17.2 8.6 8.6 0 0 0 0-17.2zM3.6 12h16.8M12 3.4c3.6 3.4 3.6 13.8 0 17.2M12 3.4c-3.6 3.4-3.6 13.8 0 17.2'),
+    ('OpenCode Phone + Basalt', '--opencode-phone', 'OpenCode on your phone, on your own Qwen4', 'M8 3h8a1.6 1.6 0 0 1 1.6 1.6v14.8A1.6 1.6 0 0 1 16 21H8a1.6 1.6 0 0 1-1.6-1.6V4.6A1.6 1.6 0 0 1 8 3zM10.4 18h3.2'),
+    ('Hermes Remote + Basalt', '--hermes-remote', 'Hermes for your other computers, on your own Qwen4', 'M4.5 5h15v10h-15zM2.5 19h19M9.5 9v2M14.5 9v2'),
     ('Basalt Chat', '--web', 'Chat with your own Qwen4 in the browser', 'M4 5h16v11h-8.4L7 20v-4H4zM8 9h8M8 12.2h5'),
     ('Basalt Settings', '--settings', 'Defaults for the model, the programs and the web page',
      'M4 7h8.4M16.6 7H20M14.5 4.9a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2zM4 12h1.4M9.6 12H20M7.5 9.9a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2zM4 17h7.4M15.6 17H20M13.5 14.9a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2z'),
@@ -1627,10 +1632,10 @@ def set_hermes(hermes, ctx):
 OPENCODE_MARK = "// Written by qwen4-run.ps1's Ubuntu version (qwen4-run.py) for OpenCode on Basalt"   # (the Windows version knows it by these words)
 
 
-def set_opencode(opencode, ctx, ask_first, name, max_out, local_only=False):
+def set_opencode(opencode, ctx, ask_first, name, max_out, local_only=False, file=None):
     ver = (output([opencode, '--version'], timeout=60).strip().splitlines() or [''])[0].strip()     # "opencode v2.5.1"
     v1 = re.search(r'(^|\s)v?1\.\d', ver) is not None
-    f = work_dir() / '.opencode/opencode.jsonc'
+    f = file or work_dir() / '.opencode/opencode.jsonc'
     with contextlib.suppress(OSError):
         if not re.match(r'// Written by (qwen4|muse-glimmer|muse-glimmer-basalt)-run\.', f.read_text('utf-8')):
             say(f"Leaving your own {f} as it is (it decides OpenCode's model and permissions in {work_dir()}).", 'warn')
@@ -2084,14 +2089,16 @@ def write_guard():                  # Claude Code settings with the hook, and fi
 
 
 # --- What to open -----------------------------------------------------------------------------------------------------------
-HARNESSES = ['guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'web']
+HARNESSES = ['guard', 'skip', 'manual', 'hermes', 'hermes-yolo', 'hermes-remote', 'opencode', 'opencode-yolo', 'opencode-web', 'opencode-web-yolo', 'opencode-phone', 'web']
 
 
 def pick_harness(on, rest):
     never = 'skippermissions' in on
-    for key in ('hermes', 'opencodeweb', 'opencode'):
+    if 'hermesremote' in on:
+        return 'hermes-remote'
+    for key in ('hermes', 'opencodephone', 'opencodeweb', 'opencode'):
         if key in on:
-            return {'opencodeweb': 'opencode-web'}.get(key, key) + ('-yolo' if never else '')
+            return {'opencodeweb': 'opencode-web', 'opencodephone': 'opencode-phone'}.get(key, key) + ('-yolo' if never else '')
     for key, name in (('web', 'web'), ('manual', 'manual'), ('skippermissions', 'skip'), ('claude', 'guard')):
         if key in on:
             return name
@@ -2106,12 +2113,13 @@ def pick_harness(on, rest):
     while True:
         new = '  (installs the first time)'
         i = menu('What do you want to open?',
-                 ['Qwen checks each command', 'Never asks', 'Asks you first', 'Asks when unsure', 'Never asks', 'Asks you first', 'Never asks', 'Web page', 'Web page, always allow', 'Web chat', 'Settings'],
+                 ['Qwen checks each command', 'Never asks', 'Asks you first', 'Asks when unsure', 'Never asks', 'For Hermes Light', 'Asks you first', 'Never asks', 'Web page', 'Web page, always allow', 'Phone app', 'Web chat', 'Settings'],
                  at, notes=['no prompts for safe work; harmful commands are blocked', 'Qwen still blocks harmful commands', 'before commands and file changes',
-                            'Qwen rates each risky command', 'Hermes still refuses its own list of dangerous commands', 'before commands and file changes', 'runs commands and edits files freely',
+                            'Qwen rates each risky command', 'Hermes still refuses its own list of dangerous commands', 'use it from your laptop, through Tailscale', 'before commands and file changes', 'runs commands and edits files freely',
                             f"{'asks you first' if setting('webAsk') else 'never asks (your setting)'}; here and on your other devices", 'the same page, but runs commands and edits files freely',
+                            f"scan a code with the OpenCode app; {'asks you first' if setting('webAsk') else 'never asks (your setting)'}",
                             "Basalt's own chat page, in your browser", 'defaults for the model, the web page and the rest'],
-                 heads={0: 'Claude Code' + ('' if find_claude() else new), 3: 'Hermes Agent' + ('' if find_hermes() else new), 5: 'OpenCode' + ('' if find_opencode() else new), 9: 'Just chat', 10: ''},
+                 heads={0: 'Claude Code' + ('' if find_claude() else new), 3: 'Hermes Agent' + ('' if find_hermes() else new), 6: 'OpenCode' + ('' if find_opencode() else new), 11: 'Just chat', 12: ''},
                  leave_word='quit')
         if i < 0:
             cancel()
@@ -2300,37 +2308,43 @@ def tailscale_state(ts):
         return {}
 
 
-def share_page(port):               # (process, address), or None when the page stays on this PC
+def connect_tailscale():            # (its program, this PC's address), or None without it: then things work on this PC only
     ts = shutil.which('tailscale')
     if not ts:
-        if menu("Tailscale isn't installed. Install it, so your other devices can open the page?", ['Yes, install it', 'No, this PC only'],
-                notes=['its official installer; asks for your password', 'you can change this in Settings, under OpenCode web page']) != 0:
-            save('webTailscale', False)
+        if menu("Tailscale isn't installed. Install it, so your other devices can reach this PC?", ['Yes, install it', 'No, this PC only'],
+                notes=['its official installer; asks for your password', 'nothing is installed']) != 0:
             return None
         ts = install_tailscale()
         if not ts:
             return None
     st = tailscale_state(ts)
     if st.get('BackendState') != 'Running':
-        if menu('Tailscale is not connected. Connect it now?', ['Yes', 'No'], notes=['your other devices can then open the page', 'the page opens on this PC only'],
+        if menu('Tailscale is not connected. Connect it now?', ['Yes', 'No'], notes=['your other devices can use it then', 'this PC only'],
                 help=['It asks for your password and shows a link: sign in there with the same account as on your other devices. They need Tailscale too (tailscale.com/download).'] * 2) != 0:
             return None
         run(['sudo', ts, 'up'])
         st = tailscale_state(ts)
         if st.get('BackendState') != 'Running':
-            say('Tailscale did not connect, so the page opens on this PC only.', 'warn')
+            say('Tailscale did not connect, so this works on this PC only.', 'warn')
             return None
         run(['sudo', ts, 'set', f'--operator={getpass.getuser()}'])     # your user may pass the page on, without the administrator
-    ip = next((x for x in (st.get('Self') or {}).get('TailscaleIPs') or [] if x.startswith('100.')), '')
+    return ts, next((x for x in (st.get('Self') or {}).get('TailscaleIPs') or [] if x.startswith('100.')), '')
+
+
+def share_page(port, net=None, probe='/api/info', code=401, to=None):   # (process, address), or None when it stays on this PC
+    net = net or connect_tailscale()
+    if not net:
+        return None
+    ts, ip = net
     log = F('tailscale-serve.log')
     for attempt in range(2):
         with open(log, 'wb') as f:  # in the foreground: Tailscale drops the forwarding by itself when this process ends
-            p = subprocess.Popen([ts, 'serve', f'--tcp={port}', f'tcp://127.0.0.1:{port}'], stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+            p = subprocess.Popen([ts, 'serve', f'--tcp={port}', f'tcp://127.0.0.1:{to or port}'], stdin=subprocess.DEVNULL, stdout=f, stderr=f)
         for _ in range(15):
             time.sleep(0.7)
             if p.poll() is not None:
                 break
-            if http_code(f'http://{ip}:{port}/api/info') == 401:
+            if http_code(f'http://{ip}:{port}{probe}') == code:
                 return p, ip
         end_child(p)
         user = getpass.getuser()    # on Linux, Tailscale obeys only the administrator until it is told otherwise
@@ -2339,7 +2353,7 @@ def share_page(port):               # (process, address), or None when the page 
         if menu(f'Tailscale only obeys the administrator. Let your user ({user}) manage it?', ['Yes', 'No'], notes=['asks for your password, once', 'the page opens on this PC only']) != 0:
             return None
         run(['sudo', ts, 'set', f'--operator={user}'])
-    say('Tailscale could not pass the page on, so it opens on this PC only. What it said:', 'warn')
+    say('Tailscale could not pass it on, so it works on this PC only. What it said:', 'warn')
     for x in tail(log, lines=6):
         say(x, 'dim')
     return None
@@ -2354,6 +2368,159 @@ def end_child(p):
             p.kill()
 
 
+def last_lines(text, log):          # why something ended
+    say(text, 'bad')
+    for x in tail(log, lines=10):
+        print(f'    {x[:300]}')
+
+
+# Hermes for Hermes Light (or Hermes Desktop) on your other computers. Hermes runs here, as its own "gateway"; the app on the other
+# computer is only the window to it. It listens on this PC only, and Tailscale passes it on. The address in its variables makes Hermes
+# ask for the sign-in: without one it takes everyone for somebody at this PC.
+def open_hermes_remote(ctx):
+    exe = find_hermes()
+    if not set_hermes(exe, ctx):
+        if menu('Hermes is set up for another model provider. Use Basalt instead?', ['Yes', 'No'], notes=["changes the model in Hermes's own config", 'opens nothing']) != 0:
+            cancel()
+        run([exe, 'config', 'set', 'model.provider', 'auto'], stdout=subprocess.DEVNULL)
+        if not set_hermes(exe, ctx):
+            fail('Could not point Hermes at Basalt. Run:  hermes config set model.provider custom')
+    port, log = setting('hermesPort'), F('hermes-remote.log')
+    inner = port + 1
+    for p in (port, inner):
+        if not port_free(p):
+            fail(f'Port {p} is already in use. Is another window like this open? Close it, or pick another port in Settings > Remote access.')
+    net = connect_tailscale()
+    if not net:
+        fail('Your other computers reach Hermes through Tailscale. Install and connect it on both (tailscale.com/download), then start this again.')
+    if not load().get('hermesSecret'):      # keeps the other computers signed in between starts
+        save('hermesSecret', secrets.token_hex(24))
+    address, local = f'http://{net[1]}:{port}', f'http://127.0.0.1:{inner}'
+    # all of these live only as long as this window; Hermes's own config stays as it is
+    env = os.environ | {'QWEN4_RUNNER_API_KEY': api_key(), 'HERMES_DASHBOARD_PUBLIC_URL': address, 'HERMES_DASHBOARD_BASIC_AUTH_USERNAME': 'hermes',
+                        'HERMES_DASHBOARD_BASIC_AUTH_PASSWORD': web_password(), 'HERMES_DASHBOARD_BASIC_AUTH_SECRET': load()['hermesSecret']}
+    gate = share = None
+    say('Starting Hermes for your other computers (up to a minute)...', 'go')
+    try:
+        with open(log, 'wb') as f:
+            gate = subprocess.Popen([exe, 'gateway', 'run', '--replace', '--listen', f'127.0.0.1:{inner}'], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+        st = {}
+        for _ in range(180):
+            time.sleep(1)
+            with contextlib.suppress(OSError, ValueError):
+                st = web(f'{local}/api/status', timeout=4)
+            if st.get('gateway_running') or gate.poll() is not None:
+                break
+        if not st.get('gateway_running'):
+            last_lines('Hermes did not start. Its last lines:', log)
+            leave(1)
+        if not st.get('auth_required'):
+            fail('This Hermes would let others in without a password, so it is not shared. Update it with:  hermes update')
+        share = share_page(port, net, '/api/status', 200, inner)
+        if not share:
+            fail('Tailscale could not pass Hermes on (see above).')
+        panel('Hermes is ready for your other computers', [('Address', address), ('User name', 'hermes'), ('Password', 'press P here to see it'), ('Works in', str(work_dir())),
+              ('In the app', 'Settings > Machines > Add connection > Remote machine: type the address, pick Sign in')],
+              'Hermes Light: hermes-agent.nousresearch.com/desktop. The other computer needs Tailscale too, with the same account. Keep this window open and this PC awake.')
+        say('Whoever signs in can run commands on this PC through Hermes.', 'warn')
+        say()
+        show_keys(('P', 'show the password'), ('S', 'stop'))
+        with keyboard() if sys.stdin.isatty() else contextlib.nullcontext():
+            while True:
+                if gate.poll() is not None:
+                    last_lines('Hermes stopped by itself. Its last lines:', log)
+                    break
+                if share[0].poll() is not None:
+                    say('Tailscale stopped passing Hermes on. Start this again.', 'bad')
+                    break
+                k = read_key(0.3).lower() if sys.stdin.isatty() else time.sleep(0.3) or ''
+                if k == 's':
+                    break
+                if k == 'p':
+                    say(f'Password: {web_password()}', 'go')
+    finally:
+        show_cursor(True)
+        for p in (share[0] if share else None, gate):
+            end_child(p)
+    after('Hermes')
+
+
+# OpenCode for its phone app. The app talks to OpenCode's background server through OpenTunnel, OpenCode's own encrypted tunnel
+# (opencode pair --remote). OpenCode remembers that switch and would put every later start of its server on the internet too. So this one
+# has its own settings folder, and it runs inside this window: closing it ends the access. Your normal OpenCode is not changed.
+def open_phone(harness, pack, ctx, max_out):
+    exe, ask_first, own, log = find_opencode(), harness == 'opencode-phone' and bool(setting('webAsk')), F('opencode-phone'), F('opencode-phone.log')
+    # a config in the work folder would win over the other one, so both say the same
+    for f in (None, own / 'basalt.jsonc'):
+        if set_opencode(exe, ctx, ask_first, pack.stem, max_out, setting('webLocalOnly'), f) == 1:
+            fail('The phone app needs OpenCode 2. Update OpenCode, then try again.')
+    # only for this window: the key, the model for every folder, and the separate settings
+    env = os.environ | {'QWEN4_RUNNER_API_KEY': api_key(), 'OPENCODE_CONFIG': str(own / 'basalt.jsonc'), 'XDG_CONFIG_HOME': str(own / 'config'), 'XDG_STATE_HOME': str(own / 'state')}
+    pair = [exe, 'pair'] + ([] if os.environ.get('BASALT_TEST_LOCAL_PAIR') else ['--remote'])   # tests stay off the internet
+
+    def ask(*args):
+        return subprocess.run([exe, *args], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode('utf-8', 'replace')
+
+    def start():
+        with open(log, 'wb') as f:
+            p = subprocess.Popen([exe, 'serve', '--service'], cwd=work_dir(), env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+        for _ in range(40):
+            time.sleep(0.5)
+            if p.poll() is not None or 'listening on' in ' '.join(tail(log)):
+                break
+        if p.poll() is not None or 'listening on' not in ' '.join(tail(log)):
+            end_child(p)
+            last_lines("OpenCode's server did not start. Its last lines:", log)
+            leave(1)
+        return p
+
+    server = None
+    try:
+        ask('service', 'stop')      # one left over from a window that ended the hard way
+        if '--remote' in pair and '"remote"' not in ask('service', 'get'):
+            if menu('Let the OpenCode app reach this PC over the internet?', ['Yes', 'No'], notes=['only while this window is open', 'opens nothing'],
+                    help=['Traffic is encrypted from end to end, and only a phone that scanned your code gets in. That phone can then run commands on this PC through OpenCode. '
+                          'It uses OpenTunnel, the service behind "opencode pair --remote".'] * 2) != 0:
+                cancel()
+            say('Setting up the tunnel (only the first time, up to a few minutes)...', 'go')
+            server = start()
+            said = ask('pair', '--remote', '--yes')
+            if '"remote"' not in ask('service', 'get'):
+                print(said[-1500:])
+                fail('OpenCode could not set up the remote access (see above).')
+            ask('service', 'stop')  # OpenCode restarted it in the background: back into this window
+            end_child(server)
+        server = start()
+        print()
+        run(pair, cwd=work_dir(), env=env)
+        panel('Scan the code with the OpenCode app', [('Get the app', 'opencode.ai/mobile (Google Play, App Store)'), ('Model', pack.stem), ('Works in', str(work_dir()))],
+              'A code works once, for five minutes. Keep this window open and the PC awake: closing it ends the access.')
+        if ask_first:
+            say('OpenCode asks on the phone before it runs a command or changes a file.')
+        else:
+            say('Always allow is ON: OpenCode runs commands and edits files on this PC without asking.', 'warn')
+        say()
+        keys = ('N', 'new code'), ('S', 'stop')
+        show_keys(*keys)
+        while True:
+            if server.poll() is not None:
+                last_lines("OpenCode's server stopped by itself. Its last lines:", log)
+                break
+            with keyboard() if sys.stdin.isatty() else contextlib.nullcontext():
+                k = read_key(0.3).lower() if sys.stdin.isatty() else time.sleep(0.3) or ''
+            if k == 's':
+                break
+            if k == 'n':
+                run(pair, cwd=work_dir(), env=env)
+                say()
+                show_keys(*keys)
+    finally:
+        show_cursor(True)
+        ask('service', 'stop')
+        end_child(server)
+    after('The phone access')
+
+
 def open_web_page(harness, pack, ctx, max_out):
     ask_first = harness == 'opencode-web' and bool(setting('webAsk'))
     if set_opencode(find_opencode(), ctx, ask_first, pack.stem, max_out, setting('webLocalOnly')) == 1:
@@ -2361,7 +2528,7 @@ def open_web_page(harness, pack, ctx, max_out):
     port, log = setting('webPort'), F('opencode-web.log')
     local = f'http://127.0.0.1:{port}'
     if not port_free(port):
-        fail(f'Port {port} is already in use. Is another OpenCode web page window open? Close it, or pick another port in Settings > OpenCode web page.')
+        fail(f'Port {port} is already in use. Is another OpenCode web page window open? Close it, or pick another port in Settings > Remote access.')
     auth = {'Authorization': 'Basic ' + base64.b64encode(f'opencode:{web_password()}'.encode()).decode()}
 
     def new_link(base):             # signs a browser in: it works once, for five minutes (without it the page only says it finds no server)
@@ -2385,12 +2552,14 @@ def open_web_page(harness, pack, ctx, max_out):
             fail('The OpenCode web page did not start (see above).')
         if setting('webTailscale'):
             share = share_page(port)
+            if not share and not shutil.which('tailscale'):
+                save('webTailscale', False)     # asked once; to change it: Settings > Remote access
         link = new_link(local)
         if not link:
             fail(f'OpenCode gave no sign-in link. Its log: {log}')
         open_browser(link)
         panel('OpenCode is open in your browser', [('This PC', local)] + ([('Other devices', 'press L here for a sign-in link')] if share else [])
-              + [('Password', 'in Settings, under OpenCode web page'), ('Works in', str(work_dir()))], 'Keep this window open and the PC awake: closing it stops the page.')
+              + [('Password', 'in Settings, under Remote access'), ('Works in', str(work_dir()))], 'Keep this window open and the PC awake: closing it stops the page.')
         if ask_first:
             say('OpenCode asks on the page before it runs a command or changes a file.')
         else:
@@ -2421,7 +2590,7 @@ def open_web_page(harness, pack, ctx, max_out):
 
 
 # --- Start -------------------------------------------------------------------------------------------------------------------
-OWN = ('setup', 'settings', 'update', 'stop', 'status', 'web', 'claude', 'manual', 'skippermissions', 'hermes', 'opencode', 'opencodeweb', 'guardhook', 'window', 'help')
+OWN = ('setup', 'settings', 'update', 'stop', 'status', 'web', 'claude', 'manual', 'skippermissions', 'hermes', 'hermesremote', 'opencode', 'opencodeweb', 'opencodephone', 'guardhook', 'window', 'help')
 
 
 def options(argv):                  # this script's own options come first; everything after them goes to the program
@@ -2505,7 +2674,8 @@ def main():
     harness = pick_harness(on, rest)
     save('lastHarness', harness)
     row('Open', *{'guard': ('Claude Code', 'Qwen checks each command'), 'skip': ('Claude Code', 'never asks'), 'manual': ('Claude Code', 'asks you first'), 'hermes': ('Hermes Agent', 'asks when unsure'),
-                  'hermes-yolo': ('Hermes Agent', 'never asks'), 'opencode': ('OpenCode', 'asks you first'), 'opencode-yolo': ('OpenCode', 'never asks'), 'opencode-web': ('OpenCode web page',),
+                  'hermes-yolo': ('Hermes Agent', 'never asks'), 'hermes-remote': ('Hermes for your other computers',), 'opencode-phone': ('OpenCode phone app',),
+                  'opencode-phone-yolo': ('OpenCode phone app', 'always allows'), 'opencode': ('OpenCode', 'asks you first'), 'opencode-yolo': ('OpenCode', 'never asks'), 'opencode-web': ('OpenCode web page',),
                   'opencode-web-yolo': ('OpenCode web page', 'always allows'), 'web': ('Web chat',)}[harness])
     if harness in ('guard', 'skip', 'manual'):
         install_claude()
@@ -2520,8 +2690,12 @@ def main():
     work_dir().mkdir(parents=True, exist_ok=True)
     if harness == 'web':
         open_chat()
+    elif harness == 'hermes-remote':
+        open_hermes_remote(ctx)
     elif harness.startswith('hermes'):
         open_hermes(harness, ctx, rest)
+    elif harness.startswith('opencode-phone'):
+        open_phone(harness, pack, ctx, max_out)
     elif harness.startswith('opencode-web'):
         open_web_page(harness, pack, ctx, max_out)
     elif harness.startswith('opencode'):

@@ -40,7 +40,7 @@ Tailscale. Everything else needs no password and stays in your home folder.
 
 To get a newer version of the script later, run the same command again.
 
-You get the same seven entries as on Windows (see below), in your apps and on your desktop.
+You get the same nine entries as on Windows (see below), in your apps and on your desktop.
 
 **Windows on the same PC?** Setup looks for the model on the Windows drive. It can copy it to Ubuntu, so nothing is downloaded again,
 or use it from there. The Windows drive is only read, never changed.
@@ -61,13 +61,15 @@ Setup first asks where to make the `Qwen4-Runner` folder and where to put the mo
 if you don't have one yet. You can change the folder later in **Basalt Settings** > Runner > Models folder, but the script doesn't
 move the files for you.
 
-It then installs everything and creates seven desktop shortcuts:
+It then installs everything and creates nine desktop shortcuts:
 
 - **Basalt** asks which way to run the model.
 - **Claude Code + Basalt** starts Basalt and opens Claude Code with the Qwen check.
 - **Hermes + Basalt** starts Basalt and opens Hermes Agent. It installs Hermes the first time.
 - **OpenCode + Basalt** starts Basalt and opens OpenCode. It installs OpenCode the first time.
 - **OpenCode Web + Basalt** opens OpenCode as a web page, on this PC and your other devices.
+- **OpenCode Phone + Basalt** shows the code to scan with OpenCode's phone app.
+- **Hermes Remote + Basalt** lets Hermes Light on your other computers use Hermes on this PC.
 - **Basalt Chat** opens the web chat directly.
 - **Basalt Settings** changes the defaults and the API key.
 
@@ -99,13 +101,15 @@ The menu is the same on both systems. The **Basalt** shortcut asks which of thes
    is left alone and Basalt is used for that launch only.
 5. **Hermes Agent with `--yolo`.** It never asks before commands. Hermes still refuses its own hard-blocked list,
    such as formatting a drive.
-6. **OpenCode.** It asks you before it runs a command or changes a file. The script points OpenCode at Basalt with a
+6. **Hermes for your other computers**, with the Hermes Light app (see below).
+7. **OpenCode.** It asks you before it runs a command or changes a file. The script points OpenCode at Basalt with a
    project config in `Documents\Claude-work\.opencode\opencode.jsonc`, so your global OpenCode setup is not changed.
    If you put your own config at that path, the script leaves it alone.
-7. **OpenCode that never asks.** This is OpenCode's own default: it runs commands and edits files freely.
-8. **OpenCode as a web page**, here and on your other devices (see below). It asks you first.
-9. **OpenCode as a web page, always allow.** The same page, but it runs commands and edits files freely.
-10. **Basalt's web chat** in your browser.
+8. **OpenCode that never asks.** This is OpenCode's own default: it runs commands and edits files freely.
+9. **OpenCode as a web page**, here and on your other devices (see below). It asks you first.
+10. **OpenCode as a web page, always allow.** The same page, but it runs commands and edits files freely.
+11. **OpenCode's phone app** (see below). It asks you first, unless you turn that off in Settings.
+12. **Basalt's web chat** in your browser.
 
 You can also pick a mode from the command line:
 
@@ -117,6 +121,8 @@ You can also pick a mode from the command line:
 | `-Hermes` | `--hermes` | Hermes. Add the never-asks option for `--yolo` |
 | `-OpenCode` | `--opencode` | OpenCode. Add the never-asks option for no prompts |
 | `-OpenCodeWeb` | `--opencode-web` | OpenCode as a web page. Add the never-asks option to always allow |
+| `-OpenCodePhone` | `--opencode-phone` | OpenCode for its phone app. Add the never-asks option to always allow |
+| `-HermesRemote` | `--hermes-remote` | Hermes for your other computers |
 | `-Web` | `--web` | Basalt's web chat |
 | `-Settings` | `--settings` | change the defaults or the API key |
 | `-Status` | `--status` | what is installed and running |
@@ -137,12 +143,39 @@ To sign in on another device, press **L** in the PC's window: it shows a link th
 device and works for five minutes. Without a sign-in, the page only says that it finds no server.
 
 - **Whoever is signed in can run commands on your PC.** The first start makes a random password. You can change it in
-  Settings > OpenCode web page, and it is saved only in `settings.json` on your PC.
+  Settings > Remote access, and it is saved only in `settings.json` on your PC.
 - OpenCode asks on the page before it runs a command or changes a file. To stop the questions, pick **Web page, always allow** in the
-  menu. For the **OpenCode Web + Basalt** shortcut, turn them off in Settings > OpenCode web page. Either way, every signed-in
+  menu. For the **OpenCode Web + Basalt** shortcut, turn them off in Settings > Remote access. Either way, every signed-in
   device can then change files and run commands on your PC without a question.
 - The page only offers the model on your PC. OpenCode's own cloud models are switched off there unless you turn them on.
 - Keep the PC awake. The page stops when it sleeps.
+
+## OpenCode on your phone
+
+1. Install the OpenCode app from [opencode.ai/mobile](https://opencode.ai/mobile) (Google Play or App Store).
+2. Pick **Phone app** in the menu, or use the **OpenCode Phone + Basalt** shortcut. The first time, it asks whether the app may reach this PC
+   over the internet.
+3. Scan the QR code with the app. A code works once, for five minutes; press **N** for a new one.
+
+This is `opencode pair --remote` with your own model behind it. The traffic goes through OpenTunnel, OpenCode's own tunnel, encrypted from end to
+end, so the phone doesn't need Tailscale.
+
+- **A connected phone can run commands on your PC.** OpenCode asks on the phone first, unless you turn that off.
+- The access ends when you close the window. Plain `opencode pair --remote` would leave it on for every later start of OpenCode; the script keeps
+  it in a settings folder of its own, so your normal OpenCode stays as it is.
+
+## Hermes on your laptop
+
+Hermes runs on this PC, with your model, and **Hermes Light** on the laptop is only the window to it.
+
+1. Install [Hermes Light](https://hermes-agent.nousresearch.com/desktop) on the laptop, and [Tailscale](https://tailscale.com/download) on both
+   computers, with the same account.
+2. On this PC, pick **For Hermes Light** in the menu, or use the **Hermes Remote + Basalt** shortcut. It shows an address and the user name
+   `hermes`. Press **P** to see the password.
+3. On the laptop, open Settings > Machines > Add connection > Remote machine, type the address, pick **Sign in** and use that user name and password.
+
+Only devices on your own Tailscale network can reach it, only with the password, and only while the window is open. Whoever signs in can run
+commands on this PC. The normal Hermes Desktop app can connect in the same way.
 
 ## Settings
 
@@ -153,7 +186,7 @@ Basalt restarts by itself when it has to.
 |---|---|
 | AI model | model, context size, auto-compact, thinking effort, temperature, top P, top K, min P, repetition penalty, longest reply, image input, drafter, context memory format, and whether to ask for the model and context each time |
 | Harness | default harness, whether to ask each time, work folder, extra options for Claude Code, Hermes and OpenCode, what to do when the harness closes |
-| OpenCode web page | password, whether to ask before commands, cloud models, Tailscale, port |
+| Remote access | password, whether to ask before commands, cloud models, Tailscale, ports |
 | Runner | port, network access, API key, unload when idle, models folder, extra Basalt options |
 
 **Changing the API key:** type or paste your own, or press `-` to have a new one made. The next launch restarts Basalt with it. Everything
@@ -181,6 +214,9 @@ One entry puts everything back to the defaults, except the API key and your mode
 - **How the Ubuntu version was tested:** setup and the model on a PC that runs Ubuntu Cinnamon 26.04. Claude Code, Hermes and OpenCode with
   the real model so far only on Ubuntu 26.04 inside Windows (WSL2), with an RTX 5060 Ti 8 GB. Opening the web page through Tailscale was
   only tested with a stand-in for Tailscale. If something doesn't work for you, please report it.
+
+- **How the remote modes were tested:** the real OpenCode, Hermes and Tailscale on Windows, with a stand-in for the model. The pairing over the
+  internet (`--remote`) with a real phone, the Hermes Light app itself, and both modes on a real Ubuntu PC are not tested yet.
 
 ## The two Qwen4 models
 
